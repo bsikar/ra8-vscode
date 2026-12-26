@@ -4,21 +4,40 @@ import * as vscode from "vscode";
 import { BoardPanel } from "./board-panel";
 import { openUartTerminal } from "./uart-terminal";
 
-function waitForPort(port: number, host: string, timeoutMs: number): Promise<void> {
+function waitForPort(proc: ChildProcess, port: number, host: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (err?: Error) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      proc.off("error", onProcError);
+      proc.off("exit", onProcExit);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onProcError = (err: Error) => finish(new Error(`Failed to launch ra8_emulator dap: ${err.message}`));
+    const onProcExit = (code: number | null, sig: NodeJS.Signals | null) =>
+      finish(new Error(`ra8_emulator dap exited early (code=${code ?? "null"}, signal=${sig ?? "null"})`));
+    proc.once("error", onProcError);
+    proc.once("exit", onProcExit);
+
     const attempt = () => {
+      if (done) return;
       const sock = net.createConnection({ port, host });
       sock.once("connect", () => {
         sock.destroy();
-        resolve();
+        finish();
       });
       sock.once("error", () => {
         sock.destroy();
+        if (done) return;
         if (Date.now() >= deadline) {
-          reject(new Error(`Timed out waiting for ra8_emulator dap on ${host}:${port}`));
+          finish(new Error(`Timed out waiting for ra8_emulator dap on ${host}:${port}`));
         } else {
-          setTimeout(attempt, 100);
+          timer = setTimeout(attempt, 100);
         }
       });
     };
@@ -43,16 +62,21 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
     const emuBin =
       String(cfg["emulatorPath"] ?? "").trim() ||
       vscode.workspace.getConfiguration("ra8").get<string>("emulatorPath", "ra8_emulator");
-    const args: string[] = ["dap", String(port)];
-    if (cfg["program"]) args.push(String(cfg["program"]));
+    const args: string[] = ["dap"];
     if (cfg["part"]) args.push("--part", String(cfg["part"]));
-    if (cfg["cpu1Program"]) args.push("--cpu1", String(cfg["cpu1Program"]));
+    args.push(String(port));
 
-    const proc = spawn(emuBin, args, { stdio: "pipe" });
+    const proc = spawn(emuBin, args, { stdio: "ignore" });
     this.procs.set(session.id, proc);
+    proc.once("error", () => this.procs.delete(session.id));
     proc.once("exit", () => this.procs.delete(session.id));
 
-    await waitForPort(port, "127.0.0.1", 5000);
+    try {
+      await waitForPort(proc, port, "127.0.0.1", 5000);
+    } catch (err) {
+      this.cleanupSession(session.id);
+      throw err;
+    }
     return new vscode.DebugAdapterServer(port, "127.0.0.1");
   }
 

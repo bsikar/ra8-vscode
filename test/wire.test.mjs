@@ -3,10 +3,12 @@ import test from "node:test";
 import wire from "../dist/wire.js";
 const {
   Core,
+  EventKind,
   Kind,
   Method,
   PROTOCOL_MAGIC,
   PROTOCOL_VERSION,
+  RunMode,
   decodeDirtyRect,
   decodeHello,
   decodeLedEvent,
@@ -16,9 +18,29 @@ const {
   encodeFrame,
   encodeHello,
   encodeRequest,
+  encodeRun,
   splitFrames,
   ticketEndpointFor,
 } = wire;
+
+test("wire constants match fw_rpc envelope and session/rpc.zig", () => {
+  assert.equal(PROTOCOL_MAGIC, 0x52384152);
+  assert.equal(PROTOCOL_VERSION, 1);
+  assert.equal(Kind.Hello, 1);
+  assert.equal(Kind.Request, 2);
+  assert.equal(Kind.Response, 3);
+  assert.equal(Kind.Event, 4);
+  assert.equal(Kind.Fault, 5);
+  assert.equal(EventKind.LedChanged, 15);
+  assert.equal(RunMode.Run, 0);
+  assert.equal(RunMode.Cont, 1);
+  assert.equal(RunMode.Step, 2);
+  assert.equal(RunMode.Next, 3);
+  assert.equal(RunMode.Finish, 4);
+  const runBytes = encodeRun(Core.Cpu0, RunMode.Cont, 0n);
+  assert.equal(runBytes[0], Core.Cpu0);
+  assert.equal(runBytes[1], 1);
+});
 
 test("frame encode and splitFrames handle partial chunks", () => {
   const f1 = encodeFrame(Kind.Hello, encodeHello(0x1234));

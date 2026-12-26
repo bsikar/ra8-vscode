@@ -16,10 +16,20 @@ import {
  * Single-pass live GLCDC/e-paper board panel for VS Code.
  * Zero frameworks, zero client-side RGBA frame scrubber bloat, clean dispose.
  */
+function originOf(url: string): string | null {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
 export class BoardPanel {
   private static current: BoardPanel | null = null;
   private readonly panel: vscode.WebviewPanel;
   private readonly rpc = new Ra8RpcClient();
+  private readonly initialOrigin: string | null;
+  private readonly bearerToken?: string;
   private disposed = false;
 
   public static open(wsUrl: string, bearerToken?: string): void {
@@ -31,6 +41,8 @@ export class BoardPanel {
   }
 
   private constructor(wsUrl: string, bearerToken?: string) {
+    this.initialOrigin = originOf(wsUrl);
+    this.bearerToken = bearerToken;
     this.panel = vscode.window.createWebviewPanel(
       "ra8Board",
       "RA8 Live Board",
@@ -40,7 +52,7 @@ export class BoardPanel {
     this.panel.webview.html = this.buildHtml(wsUrl);
 
     this.panel.webview.onDidReceiveMessage((msg: Record<string, unknown>) => {
-      void this.handleWebviewMessage(msg, bearerToken);
+      void this.handleWebviewMessage(msg);
     });
     this.panel.onDidDispose(() => this.dispose());
 
@@ -61,6 +73,9 @@ export class BoardPanel {
       const led = decodeLedEvent(ev.address);
       void this.panel.webview.postMessage({ type: "led", ...led });
     });
+    this.rpc.on("error", (err: Error) => {
+      if (!this.disposed) void this.panel.webview.postMessage({ type: "status", text: `Error: ${err.message}` });
+    });
     this.rpc.on("close", () => {
       if (!this.disposed) void this.panel.webview.postMessage({ type: "status", text: "Disconnected" });
     });
@@ -70,26 +85,50 @@ export class BoardPanel {
 
   private async connect(wsUrl: string, bearerToken?: string): Promise<void> {
     try {
+      if (this.disposed) return;
       await this.panel.webview.postMessage({ type: "status", text: `Connecting to ${wsUrl}...` });
+      if (this.disposed) return;
       await this.rpc.connect(wsUrl, { bearerToken });
+      if (this.disposed) {
+        this.rpc.disconnect();
+        return;
+      }
       await this.rpc.subscribe(Core.Cpu0, Topic.LcdDirty, 60);
+      if (this.disposed) {
+        this.rpc.disconnect();
+        return;
+      }
       await this.rpc.subscribe(Core.Cpu0, Topic.Session);
+      if (this.disposed) {
+        this.rpc.disconnect();
+        return;
+      }
       const parts = await this.rpc.getBoardParts().catch(() => null);
+      if (this.disposed) return;
       if (parts) {
         await this.panel.webview.postMessage({ type: "parts", parts });
       }
+      if (this.disposed) return;
       await this.panel.webview.postMessage({ type: "status", text: `Connected (${wsUrl})` });
     } catch (err) {
+      if (this.disposed) return;
       const detail = err instanceof Error ? err.message : String(err);
       await this.panel.webview.postMessage({ type: "status", text: `Error: ${detail}` });
     }
   }
 
-  private async handleWebviewMessage(msg: Record<string, unknown>, bearerToken?: string): Promise<void> {
+  private async handleWebviewMessage(msg: Record<string, unknown>): Promise<void> {
     try {
       switch (msg["type"]) {
         case "connect":
-          if (typeof msg["url"] === "string") await this.connect(msg["url"], bearerToken);
+          if (typeof msg["url"] === "string") {
+            const targetOrigin = originOf(msg["url"]);
+            const token =
+              this.bearerToken && this.initialOrigin && targetOrigin === this.initialOrigin
+                ? this.bearerToken
+                : undefined;
+            await this.connect(msg["url"], token);
+          }
           break;
         case "run":
           await this.rpc.run();

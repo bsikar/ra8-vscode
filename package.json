@@ -48,10 +48,6 @@
                 "type": "string",
                 "description": "Path to Cortex-M firmware .elf image (CPU0)."
               },
-              "cpu1Program": {
-                "type": "string",
-                "description": "Optional CPU1 firmware .elf image (dual-core RA8D2/RA8P1)."
-              },
               "part": {
                 "type": "string",
                 "default": "ra8d2",

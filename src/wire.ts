@@ -4,16 +4,16 @@
  */
 
 export const HEADER_BYTES = 6;
-export const PROTOCOL_MAGIC = 0x52413852; // "R8AR" LE
+export const PROTOCOL_MAGIC = 0x52384152; // "RA8R" LE
 export const PROTOCOL_VERSION = 1;
 export const MAX_PAYLOAD = 16 * 1024 * 1024;
 
 export enum Kind {
   Hello = 1,
-  Fault = 2,
-  Request = 3,
-  Response = 4,
-  Event = 5,
+  Request = 2,
+  Response = 3,
+  Event = 4,
+  Fault = 5,
 }
 
 export enum Core {
@@ -22,8 +22,11 @@ export enum Core {
 }
 
 export enum RunMode {
-  Cont = 0,
-  Step = 1,
+  Run = 0,
+  Cont = 1,
+  Step = 2,
+  Next = 3,
+  Finish = 4,
 }
 
 export enum InputKind {
@@ -34,7 +37,7 @@ export enum InputKind {
 }
 
 export enum EventKind {
-  LedChanged = 8,
+  LedChanged = 15,
 }
 
 export enum Topic {

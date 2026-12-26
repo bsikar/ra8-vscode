@@ -122,9 +122,9 @@ export class Ra8RpcClient extends EventEmitter {
           });
         } catch (err) {
           const error = err instanceof Error ? err : new Error(String(err));
-          this.emit("error", error);
           finishErr(error);
           this.disconnect();
+          if (this.listenerCount("error") > 0) this.emit("error", error);
         }
       };
     });

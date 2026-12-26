@@ -11,33 +11,50 @@ export function openUartTerminal(wsUrl: string, bearerToken?: string): vscode.Te
   const rpc = new Ra8RpcClient();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
+  let closed = false;
+  const write = (text: string) => {
+    if (!closed) writeEmitter.fire(text);
+  };
 
   const pty: vscode.Pseudoterminal = {
     onDidWrite: writeEmitter.event,
     open: () => {
-      writeEmitter.fire(`[ra8-uart] connecting to ${wsUrl}...\r\n`);
+      write(`[ra8-uart] connecting to ${wsUrl}...\r\n`);
       rpc.on("uart", (ev: UartEvent) => {
         const text = decoder.decode(ev.bytes, { stream: true }).replace(/\r?\n/g, "\r\n");
-        if (text) writeEmitter.fire(text);
+        if (text) write(text);
       });
-      rpc.on("close", () => writeEmitter.fire("\r\n[ra8-uart] disconnected\r\n"));
+      rpc.on("error", (err: Error) => write(`\r\n[ra8-uart] error: ${err.message}\r\n`));
+      rpc.on("close", () => write("\r\n[ra8-uart] disconnected\r\n"));
       void rpc
         .connect(wsUrl, { bearerToken })
-        .then(() => rpc.subscribe(Core.Cpu0, Topic.Uart))
-        .then(() => writeEmitter.fire("[ra8-uart] attached (CPU0 UART)\r\n"))
+        .then(() => {
+          if (closed) {
+            rpc.disconnect();
+            return;
+          }
+          return rpc.subscribe(Core.Cpu0, Topic.Uart).then(() => {
+            if (closed) {
+              rpc.disconnect();
+              return;
+            }
+            write("[ra8-uart] attached (CPU0 UART)\r\n");
+          });
+        })
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
-          writeEmitter.fire(`[ra8-uart] error: ${msg}\r\n`);
+          write(`[ra8-uart] error: ${msg}\r\n`);
         });
     },
     handleInput: (data: string) => {
-      if (!rpc.connected) return;
+      if (closed || !rpc.connected) return;
       void rpc.sendUart(encoder.encode(data)).catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
-        writeEmitter.fire(`\r\n[ra8-uart] tx error: ${msg}\r\n`);
+        write(`\r\n[ra8-uart] tx error: ${msg}\r\n`);
       });
     },
     close: () => {
+      closed = true;
       rpc.disconnect();
       writeEmitter.dispose();
     },
