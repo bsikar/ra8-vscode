@@ -1,0 +1,142 @@
+{
+  "name": "ra8-vscode",
+  "displayName": "RA8 Emulator",
+  "description": "Lean VS Code companion for ra8_emulator: DAP debugger (with reverse stepping), live GLCDC/e-paper board panel, and target UART terminal.",
+  "version": "0.1.0",
+  "publisher": "bsikar",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bsikar/ra8-vscode"
+  },
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "Debuggers",
+    "Other"
+  ],
+  "activationEvents": [
+    "onDebugResolve:ra8",
+    "onCommand:ra8.openBoard",
+    "onCommand:ra8.openUart"
+  ],
+  "main": "./dist/extension.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "watch": "tsc -watch -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "npm run build && node --test test/wire.test.mjs"
+  },
+  "contributes": {
+    "debuggers": [
+      {
+        "type": "ra8",
+        "label": "RA8 Emulator (DAP)",
+        "languages": [
+          "zig",
+          "c",
+          "cpp"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Path to Cortex-M firmware .elf image (CPU0)."
+              },
+              "cpu1Program": {
+                "type": "string",
+                "description": "Optional CPU1 firmware .elf image (dual-core RA8D2/RA8P1)."
+              },
+              "part": {
+                "type": "string",
+                "default": "ra8d2",
+                "description": "Target silicon or board alias (ra8d2, ra8p1, ra8e1, ra4t1, cortex-m85)."
+              },
+              "port": {
+                "type": "number",
+                "default": 4711,
+                "description": "Loopback TCP port for `ra8_emulator dap`."
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": true,
+                "description": "Halt immediately on entry before running firmware."
+              },
+              "emulatorPath": {
+                "type": "string",
+                "description": "Override path to `ra8_emulator` binary."
+              }
+            }
+          },
+          "attach": {
+            "properties": {
+              "port": {
+                "type": "number",
+                "default": 4711,
+                "description": "Loopback TCP port of a running `ra8_emulator dap` server."
+              },
+              "host": {
+                "type": "string",
+                "default": "127.0.0.1",
+                "description": "Host of the running DAP server."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "ra8",
+            "request": "launch",
+            "name": "RA8 Emulator: Launch ELF",
+            "program": "${workspaceFolder}/zig-out/bin/app.elf",
+            "part": "ra8d2",
+            "stopOnEntry": true
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "ra8.openBoard",
+        "title": "RA8: Open Live Board Panel"
+      },
+      {
+        "command": "ra8.openUart",
+        "title": "RA8: Open Target UART Console"
+      },
+      {
+        "command": "ra8.stepBack",
+        "title": "RA8: Step Back (Time-Travel)"
+      },
+      {
+        "command": "ra8.reverseContinue",
+        "title": "RA8: Reverse Continue (Time-Travel)"
+      }
+    ],
+    "configuration": {
+      "title": "RA8 Emulator",
+      "properties": {
+        "ra8.emulatorPath": {
+          "type": "string",
+          "default": "ra8_emulator",
+          "description": "Path to the `ra8_emulator` executable."
+        },
+        "ra8.serveUrl": {
+          "type": "string",
+          "default": "ws://127.0.0.1:4567",
+          "description": "WebSocket URL of `ra8_emulator serve --listen tcp:127.0.0.1:4567`."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.95.0",
+    "typescript": "^5.7.2"
+  }
+}
