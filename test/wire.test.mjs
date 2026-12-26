@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import http from "node:http";
 import test from "node:test";
+import rpcMod from "../dist/rpc-client.js";
 import wire from "../dist/wire.js";
+const { Ra8RpcClient } = rpcMod;
 const {
   Core,
   EventKind,
@@ -8,8 +12,10 @@ const {
   Method,
   PROTOCOL_MAGIC,
   PROTOCOL_VERSION,
+  RpcCode,
   RunMode,
   decodeDirtyRect,
+  decodeFault,
   decodeHello,
   decodeLedEvent,
   decodeResponse,
@@ -19,6 +25,7 @@ const {
   encodeHello,
   encodeRequest,
   encodeRun,
+  faultCodeName,
   splitFrames,
   ticketEndpointFor,
 } = wire;
@@ -133,5 +140,108 @@ test("decodeUart, decodeLedEvent, and ticketEndpointFor", () => {
   assert.equal(
     ticketEndpointFor("ws://127.0.0.1:4567", false),
     "http://127.0.0.1:4567/auth/ws-ticket"
+  );
+});
+
+function encodeFaultPayload(code, version) {
+  const buf = new Uint8Array(4);
+  const dv = new DataView(buf.buffer);
+  dv.setUint16(0, code, true);
+  dv.setUint16(2, version, true);
+  return buf;
+}
+
+function wsBinaryFrame(payload) {
+  assert.ok(payload.length < 126);
+  const out = Buffer.alloc(2 + payload.length);
+  out[0] = 0x82; // FIN + binary opcode
+  out[1] = payload.length;
+  out.set(payload, 2);
+  return out;
+}
+
+async function withMockWsServer(onUpgrade, fn) {
+  const server = http.createServer();
+  const sockets = new Set();
+  server.on("upgrade", (req, socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    const key = req.headers["sec-websocket-key"];
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    onUpgrade(socket);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    await fn(`ws://127.0.0.1:${port}`);
+  } finally {
+    for (const s of sockets) s.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+test("decodeFault and faultCodeName decode fw_rpc Fault envelopes", () => {
+  const f = decodeFault(encodeFaultPayload(RpcCode.VersionMismatch, 2));
+  assert.equal(f.code, RpcCode.VersionMismatch);
+  assert.equal(f.version, 2);
+  assert.equal(faultCodeName(f.code), "version_mismatch");
+  assert.equal(faultCodeName(RpcCode.BadMagic), "bad_magic");
+  assert.equal(faultCodeName(RpcCode.NotReady), "not_ready");
+  assert.equal(faultCodeName(0x0105), "code_261");
+  assert.throws(() => decodeFault(new Uint8Array(3)), /Truncated Fault/);
+});
+
+test("Ra8RpcClient rejects immediately when server responds with Kind.Fault during handshake", async () => {
+  await withMockWsServer(
+    (socket) => {
+      socket.once("data", () => {
+        const frame = encodeFrame(Kind.Fault, encodeFaultPayload(RpcCode.VersionMismatch, 2));
+        socket.write(wsBinaryFrame(frame));
+      });
+    },
+    async (url) => {
+      const client = new Ra8RpcClient();
+      const start = Date.now();
+      await assert.rejects(
+        () => client.connect(url, { timeoutMs: 4000 }),
+        /RPC fault: version_mismatch \(code=4, peer v=2\)/
+      );
+      assert.ok(Date.now() - start < 1500, "Fault must reject immediately instead of waiting for handshake timeout");
+      assert.equal(client.connected, false);
+    }
+  );
+});
+
+test("Ra8RpcClient fails pending calls and emits error on mid-session Kind.Fault", async () => {
+  await withMockWsServer(
+    (socket) => {
+      let step = 0;
+      socket.on("data", () => {
+        if (step++ === 0) {
+          socket.write(wsBinaryFrame(encodeFrame(Kind.Hello, encodeHello())));
+        } else {
+          socket.write(wsBinaryFrame(encodeFrame(Kind.Fault, encodeFaultPayload(RpcCode.NotReady, 1))));
+        }
+      });
+    },
+    async (url) => {
+      const client = new Ra8RpcClient();
+      const errors = [];
+      client.on("error", (err) => errors.push(err));
+      await client.connect(url, { timeoutMs: 2000 });
+      await assert.rejects(
+        () => client.run(),
+        /RPC fault: not_ready \(code=6, peer v=1\)/
+      );
+      assert.equal(errors.length, 1);
+      assert.match(errors[0].message, /RPC fault: not_ready/);
+      assert.equal(client.connected, false);
+    }
   );
 });

@@ -16,6 +16,7 @@ import {
   decodeBoardParts,
   decodeDirtyRect,
   decodeEvent,
+  decodeFault,
   decodeHello,
   decodeResponse,
   decodeSessionEvent,
@@ -29,6 +30,7 @@ import {
   encodeRun,
   encodeSeek,
   encodeSubscribe,
+  faultCodeName,
   splitFrames,
   ticketEndpointFor,
 } from "./wire";
@@ -123,6 +125,7 @@ export class Ra8RpcClient extends EventEmitter {
         } catch (err) {
           const error = err instanceof Error ? err : new Error(String(err));
           finishErr(error);
+          this.failPending(error);
           this.disconnect();
           if (this.listenerCount("error") > 0) this.emit("error", error);
         }
@@ -225,6 +228,9 @@ export class Ra8RpcClient extends EventEmitter {
         if (ev.topic === Topic.LcdDirty) this.emit("lcd", decodeDirtyRect(ev.payload) as DirtyRect);
         else if (ev.topic === Topic.Uart) this.emit("uart", decodeUart(ev.payload) as UartEvent);
         else if (ev.topic === Topic.Session) this.emit("session", decodeSessionEvent(ev.payload) as SessionEvent);
+      } else if (f.kind === Kind.Fault) {
+        const fault = decodeFault(f.payload);
+        throw new Error(`RPC fault: ${faultCodeName(fault.code)} (code=${fault.code}, peer v=${fault.version})`);
       }
     }
   }

@@ -16,6 +16,15 @@ export enum Kind {
   Fault = 5,
 }
 
+export enum RpcCode {
+  UnknownMethod = 1,
+  BadArgs = 2,
+  Failed = 3,
+  VersionMismatch = 4,
+  BadMagic = 5,
+  NotReady = 6,
+}
+
 export enum Core {
   Cpu0 = 0,
   Cpu1 = 1,
@@ -76,6 +85,11 @@ export interface ResponseEnvelope {
 export interface EventEnvelope {
   topic: number;
   payload: Uint8Array;
+}
+
+export interface FaultEnvelope {
+  code: number;
+  version: number;
 }
 
 export interface DirtyRect {
@@ -199,6 +213,34 @@ export function decodeEvent(payload: Uint8Array): EventEnvelope {
   const len = view.getUint32(2, true);
   if (payload.length < 6 + len) throw new Error("Truncated Event body");
   return { topic, payload: payload.subarray(6, 6 + len) };
+}
+
+export function decodeFault(payload: Uint8Array): FaultEnvelope {
+  if (payload.length < 4) throw new Error("Truncated Fault");
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  return {
+    code: view.getUint16(0, true),
+    version: view.getUint16(2, true),
+  };
+}
+
+export function faultCodeName(code: number): string {
+  switch (code) {
+    case RpcCode.UnknownMethod:
+      return "unknown_method";
+    case RpcCode.BadArgs:
+      return "bad_args";
+    case RpcCode.Failed:
+      return "failed";
+    case RpcCode.VersionMismatch:
+      return "version_mismatch";
+    case RpcCode.BadMagic:
+      return "bad_magic";
+    case RpcCode.NotReady:
+      return "not_ready";
+    default:
+      return `code_${code}`;
+  }
 }
 
 export function encodeCoreOnly(core: Core): Uint8Array {

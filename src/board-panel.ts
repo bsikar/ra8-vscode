@@ -57,7 +57,7 @@ export class BoardPanel {
     this.panel.onDidDispose(() => this.dispose());
 
     this.rpc.on("lcd", (rect: DirtyRect) => {
-      if (this.disposed) return;
+      if (this.disposed || rect.width === 0 || rect.height === 0) return;
       const rgba = dirtyRectToRgba(rect);
       void this.panel.webview.postMessage({
         type: "lcd",
@@ -65,7 +65,7 @@ export class BoardPanel {
         y: rect.y,
         width: rect.width,
         height: rect.height,
-        rgba: Array.from(rgba),
+        rgba: new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength),
       });
     });
     this.rpc.on("session", (ev: SessionEvent) => {
@@ -174,7 +174,9 @@ export class BoardPanel {
 
   private buildHtml(defaultUrl: string): string {
     const nonce = crypto.randomBytes(16).toString("hex");
-    const safeUrl = defaultUrl.replace(/["&<>]/g, "");
+    const safeUrl = defaultUrl.replace(/[&"<>]/g, (ch) =>
+      ch === "&" ? "&amp;" : ch === '"' ? "&quot;" : ch === "<" ? "&lt;" : "&gt;"
+    );
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -254,9 +256,15 @@ export class BoardPanel {
           btnsEl.appendChild(b);
         });
       } else if (m.type === 'lcd') {
+        if (m.width <= 0 || m.height <= 0) return;
         if (m.x + m.width > canvas.width) canvas.width = m.x + m.width;
         if (m.y + m.height > canvas.height) canvas.height = m.y + m.height;
-        const img = new ImageData(new Uint8ClampedArray(m.rgba), m.width, m.height);
+        const pixels = m.rgba instanceof Uint8ClampedArray
+          ? m.rgba
+          : ArrayBuffer.isView(m.rgba)
+            ? new Uint8ClampedArray(m.rgba.buffer, m.rgba.byteOffset, m.rgba.byteLength)
+            : new Uint8ClampedArray(m.rgba);
+        const img = new ImageData(pixels, m.width, m.height);
         ctx.putImageData(img, m.x, m.y);
       } else if (m.type === 'led') {
         const el = ledNodes[m.index];

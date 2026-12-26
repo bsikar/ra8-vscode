@@ -109,6 +109,16 @@ async function promptTokenIfNonLoopback(wsUrl: string): Promise<string | undefin
   });
 }
 
+function activeRa8Target(): { session: vscode.DebugSession; threadId: number } | null {
+  const item = vscode.debug.activeStackItem;
+  if (item && item.session.type === "ra8") {
+    return { session: item.session, threadId: item.threadId };
+  }
+  const session = vscode.debug.activeDebugSession;
+  if (!session || session.type !== "ra8") return null;
+  return { session, threadId: 1 };
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const factory = new Ra8DebugAdapterFactory();
   context.subscriptions.push(
@@ -126,14 +136,14 @@ export function activate(context: vscode.ExtensionContext): void {
       openUartTerminal(wsUrl, token || undefined);
     }),
     vscode.commands.registerCommand("ra8.stepBack", async () => {
-      const session = vscode.debug.activeDebugSession;
-      if (!session || session.type !== "ra8") return;
-      await session.customRequest("stepBack", { threadId: 1 });
+      const target = activeRa8Target();
+      if (!target) return;
+      await target.session.customRequest("stepBack", { threadId: target.threadId });
     }),
     vscode.commands.registerCommand("ra8.reverseContinue", async () => {
-      const session = vscode.debug.activeDebugSession;
-      if (!session || session.type !== "ra8") return;
-      await session.customRequest("reverseContinue", { threadId: 1 });
+      const target = activeRa8Target();
+      if (!target) return;
+      await target.session.customRequest("reverseContinue", { threadId: target.threadId });
     })
   );
 }
