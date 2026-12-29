@@ -138,7 +138,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("ra8.stepBack", async () => {
       const target = activeRa8Target();
       if (!target) return;
-      await target.session.customRequest("stepBack", { threadId: target.threadId });
+      await target.session.customRequest("stepBack", {
+        threadId: target.threadId,
+        granularity: "instruction",
+      });
     }),
     vscode.commands.registerCommand("ra8.reverseContinue", async () => {
       const target = activeRa8Target();
