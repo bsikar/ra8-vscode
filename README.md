@@ -2,6 +2,10 @@
 
 Lean VS Code companion extension for [`bsikar/ra8-emulator`](https://github.com/bsikar/ra8-emulator).
 
+![RA8 Emulator VS Code demo](docs/demo.webp)
+
+*Interactive `1024×600` GLCDC Peripheral Inspector (touch keyboard, filter buttons, live UART search, `SW1`/`SW2`, LEDs), interrupt-driven SCI8 UART echo with time-travel `seek`, and source-level Cortex-M85 DAP debugging. [Download full 1080p MP4](docs/demo.mp4).*
+
 VS Code already gives you the code editor, `zls` LSP, Vim, terminal, Git, search, and native debugger UI. This extension (compact TypeScript, zero runtime dependencies) adds only the MCU-specific pieces:
 
 - **DAP Debugger (`type: "ra8"`):** Launches (`ra8_emulator dap [--part NAME] PORT`) or attaches to an existing `ra8_emulator dap` server for Cortex-M85/M55/M33 debugging (breakpoints, registers, DWARF locals, dual-core threads, `stepBack` at instruction granularity, and `reverseContinue` when the DAP target has time-travel history enabled).
