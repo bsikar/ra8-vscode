@@ -12,6 +12,7 @@ export function openUartTerminal(wsUrl: string, bearerToken?: string): vscode.Te
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let closed = false;
+  let lastRpcError: Error | null = null;
   const write = (text: string) => {
     if (!closed) writeEmitter.fire(text);
   };
@@ -24,7 +25,10 @@ export function openUartTerminal(wsUrl: string, bearerToken?: string): vscode.Te
         const text = decoder.decode(ev.bytes, { stream: true }).replace(/\r?\n/g, "\r\n");
         if (text) write(text);
       });
-      rpc.on("error", (err: Error) => write(`\r\n[ra8-uart] error: ${err.message}\r\n`));
+      rpc.on("error", (err: Error) => {
+        lastRpcError = err;
+        write(`\r\n[ra8-uart] error: ${err.message}\r\n`);
+      });
       rpc.on("close", () => write("\r\n[ra8-uart] disconnected\r\n"));
       void rpc
         .connect(wsUrl, { bearerToken })
@@ -42,6 +46,7 @@ export function openUartTerminal(wsUrl: string, bearerToken?: string): vscode.Te
           });
         })
         .catch((err: unknown) => {
+          if (err === lastRpcError) return;
           const msg = err instanceof Error ? err.message : String(err);
           write(`[ra8-uart] error: ${msg}\r\n`);
         });

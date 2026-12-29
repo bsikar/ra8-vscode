@@ -24,6 +24,16 @@ function originOf(url: string): string | null {
   }
 }
 
+function parseClampedCoord(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return Math.max(0, Math.min(0xffff, Math.round(raw)));
+}
+
+function parseButtonIndex(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > 0xff) return null;
+  return raw;
+}
+
 export class BoardPanel {
   private static current: BoardPanel | null = null;
   private readonly panel: vscode.WebviewPanel;
@@ -31,6 +41,7 @@ export class BoardPanel {
   private readonly initialOrigin: string | null;
   private readonly bearerToken?: string;
   private disposed = false;
+  private lastRpcError: Error | null = null;
 
   public static open(wsUrl: string, bearerToken?: string): void {
     if (BoardPanel.current) {
@@ -47,7 +58,7 @@ export class BoardPanel {
       "ra8Board",
       "RA8 Live Board",
       vscode.ViewColumn.Beside,
-      { enableScripts: true, retainContextWhenHidden: false }
+      { enableScripts: true, retainContextWhenHidden: true }
     );
     this.panel.webview.html = this.buildHtml(wsUrl);
 
@@ -74,6 +85,7 @@ export class BoardPanel {
       void this.panel.webview.postMessage({ type: "led", ...led });
     });
     this.rpc.on("error", (err: Error) => {
+      this.lastRpcError = err;
       if (!this.disposed) void this.panel.webview.postMessage({ type: "status", text: `Error: ${err.message}` });
     });
     this.rpc.on("close", () => {
@@ -84,6 +96,7 @@ export class BoardPanel {
   }
 
   private async connect(wsUrl: string, bearerToken?: string): Promise<void> {
+    this.lastRpcError = null;
     try {
       if (this.disposed) return;
       await this.panel.webview.postMessage({ type: "status", text: `Connecting to ${wsUrl}...` });
@@ -104,14 +117,14 @@ export class BoardPanel {
         return;
       }
       const parts = await this.rpc.getBoardParts().catch(() => null);
-      if (this.disposed) return;
+      if (this.disposed || !this.rpc.connected) return;
       if (parts) {
         await this.panel.webview.postMessage({ type: "parts", parts });
       }
-      if (this.disposed) return;
+      if (this.disposed || !this.rpc.connected) return;
       await this.panel.webview.postMessage({ type: "status", text: `Connected (${wsUrl})` });
     } catch (err) {
-      if (this.disposed) return;
+      if (this.disposed || err === this.lastRpcError) return;
       const detail = err instanceof Error ? err.message : String(err);
       await this.panel.webview.postMessage({ type: "status", text: `Error: ${detail}` });
     }
@@ -144,21 +157,28 @@ export class BoardPanel {
             await this.rpc.seek(msg["target"].trim());
           }
           break;
-        case "tap":
+        case "tap": {
+          const x = parseClampedCoord(msg["x"]);
+          const y = parseClampedCoord(msg["y"]);
+          if (x === null || y === null) break;
           await this.rpc.sendInput({
             core: Core.Cpu0,
             kind: InputKind.Tap,
-            x: Number(msg["x"] ?? 0),
-            y: Number(msg["y"] ?? 0),
+            x,
+            y,
           });
           break;
-        case "button":
+        }
+        case "button": {
+          const button = parseButtonIndex(msg["index"]);
+          if (button === null) break;
           await this.rpc.sendInput({
             core: Core.Cpu0,
             kind: InputKind.Button,
-            button: Number(msg["index"] ?? 0),
+            button,
           });
           break;
+        }
       }
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
@@ -217,6 +237,21 @@ export class BoardPanel {
     const btnsEl = document.getElementById('buttons');
     const ledNodes = [];
 
+    function resizeCanvasPreserving(nextW, nextH) {
+      if (nextW === canvas.width && nextH === canvas.height) return;
+      let snapshot = null;
+      if (canvas.width > 0 && canvas.height > 0) {
+        snapshot = document.createElement('canvas');
+        snapshot.width = canvas.width;
+        snapshot.height = canvas.height;
+        const snapCtx = snapshot.getContext('2d');
+        if (snapCtx) snapCtx.drawImage(canvas, 0, 0);
+      }
+      canvas.width = nextW;
+      canvas.height = nextH;
+      if (snapshot && ctx) ctx.drawImage(snapshot, 0, 0);
+    }
+
     document.getElementById('connectBtn').onclick = () => vscode.postMessage({ type: 'connect', url: document.getElementById('url').value });
     document.getElementById('runBtn').onclick = () => vscode.postMessage({ type: 'run' });
     document.getElementById('pauseBtn').onclick = () => vscode.postMessage({ type: 'pause' });
@@ -225,8 +260,11 @@ export class BoardPanel {
 
     canvas.addEventListener('click', (ev) => {
       const r = canvas.getBoundingClientRect();
-      const x = Math.round(((ev.clientX - r.left) / r.width) * canvas.width);
-      const y = Math.round(((ev.clientY - r.top) / r.height) * canvas.height);
+      if (r.width <= 0 || r.height <= 0 || canvas.width <= 0 || canvas.height <= 0) return;
+      const rawX = Math.round(((ev.clientX - r.left) / r.width) * canvas.width);
+      const rawY = Math.round(((ev.clientY - r.top) / r.height) * canvas.height);
+      const x = Math.max(0, Math.min(canvas.width - 1, rawX));
+      const y = Math.max(0, Math.min(canvas.height - 1, rawY));
       vscode.postMessage({ type: 'tap', x, y });
     });
 
@@ -236,8 +274,7 @@ export class BoardPanel {
         statusEl.textContent = m.text;
       } else if (m.type === 'parts') {
         if (m.parts.panelWidth > 0 && m.parts.panelHeight > 0) {
-          canvas.width = m.parts.panelWidth;
-          canvas.height = m.parts.panelHeight;
+          resizeCanvasPreserving(m.parts.panelWidth, m.parts.panelHeight);
         }
         ledsEl.innerHTML = '';
         ledNodes.length = 0;
@@ -257,15 +294,18 @@ export class BoardPanel {
         });
       } else if (m.type === 'lcd') {
         if (m.width <= 0 || m.height <= 0) return;
-        if (m.x + m.width > canvas.width) canvas.width = m.x + m.width;
-        if (m.y + m.height > canvas.height) canvas.height = m.y + m.height;
+        const nextW = Math.max(canvas.width, m.x + m.width);
+        const nextH = Math.max(canvas.height, m.y + m.height);
+        if (nextW !== canvas.width || nextH !== canvas.height) {
+          resizeCanvasPreserving(nextW, nextH);
+        }
         const pixels = m.rgba instanceof Uint8ClampedArray
           ? m.rgba
           : ArrayBuffer.isView(m.rgba)
             ? new Uint8ClampedArray(m.rgba.buffer, m.rgba.byteOffset, m.rgba.byteLength)
             : new Uint8ClampedArray(m.rgba);
         const img = new ImageData(pixels, m.width, m.height);
-        ctx.putImageData(img, m.x, m.y);
+        if (ctx) ctx.putImageData(img, m.x, m.y);
       } else if (m.type === 'led') {
         const el = ledNodes[m.index];
         if (el) el.classList.toggle('on', Boolean(m.on));

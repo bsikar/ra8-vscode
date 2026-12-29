@@ -4,7 +4,6 @@ import {
   Core,
   type DirtyRect,
   type Hello,
-  type InputKind,
   Kind,
   Method,
   PROTOCOL_MAGIC,
@@ -51,6 +50,9 @@ export class Ra8RpcClient extends EventEmitter {
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
   private hello: Hello | null = null;
+  private connectGen = 0;
+  private connectAbort: AbortController | null = null;
+  private cancelHandshake: ((err: Error) => void) | null = null;
 
   public get connected(): boolean {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN && this.hello !== null;
@@ -61,25 +63,57 @@ export class Ra8RpcClient extends EventEmitter {
     opts?: { bearerToken?: string; observer?: boolean; timeoutMs?: number }
   ): Promise<Hello> {
     this.disconnect();
+    const gen = this.connectGen;
     const timeoutMs = opts?.timeoutMs ?? 5000;
     let targetUrl = wsUrl;
     if (opts?.bearerToken) {
       const endpoint = ticketEndpointFor(wsUrl, Boolean(opts.observer));
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${opts.bearerToken}` },
-      });
-      if (!resp.ok) throw new Error(`Auth ticket exchange failed (HTTP ${resp.status})`);
-      const body = (await resp.json()) as { ticket?: string };
-      if (!body.ticket) throw new Error("Auth ticket response missing ticket");
-      const u = new URL(wsUrl);
-      u.searchParams.set("ticket", body.ticket);
-      if (opts.observer) u.searchParams.set("role", "observer");
-      targetUrl = u.toString();
+      const ac = new AbortController();
+      this.connectAbort = ac;
+      let timedOut = false;
+      const fetchTimer = setTimeout(() => {
+        timedOut = true;
+        ac.abort();
+      }, timeoutMs);
+      try {
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${opts.bearerToken}` },
+          signal: ac.signal,
+        });
+        if (this.connectGen !== gen) {
+          throw new Error("Client disconnected");
+        }
+        if (!resp.ok) throw new Error(`Auth ticket exchange failed (HTTP ${resp.status})`);
+        const body = (await resp.json()) as { ticket?: string };
+        if (this.connectGen !== gen) {
+          throw new Error("Client disconnected");
+        }
+        if (!body.ticket) throw new Error("Auth ticket response missing ticket");
+        const u = new URL(wsUrl);
+        u.searchParams.set("ticket", body.ticket);
+        if (opts.observer) u.searchParams.set("role", "observer");
+        targetUrl = u.toString();
+      } catch (err) {
+        if (this.connectGen !== gen) {
+          throw new Error("Client disconnected");
+        }
+        if (timedOut) {
+          throw new Error(`Auth ticket exchange timed out after ${timeoutMs}ms`);
+        }
+        throw err;
+      } finally {
+        clearTimeout(fetchTimer);
+        if (this.connectAbort === ac) this.connectAbort = null;
+      }
     } else if (opts?.observer) {
       const u = new URL(wsUrl);
       u.searchParams.set("role", "observer");
       targetUrl = u.toString();
+    }
+
+    if (this.connectGen !== gen) {
+      throw new Error("Client disconnected");
     }
 
     return new Promise<Hello>((resolve, reject) => {
@@ -87,53 +121,90 @@ export class Ra8RpcClient extends EventEmitter {
       socket.binaryType = "arraybuffer";
       this.ws = socket;
       let settled = false;
-      const timer = setTimeout(() => {
+
+      const finishOk = (h: Hello) => {
         if (settled) return;
         settled = true;
-        this.disconnect();
-        reject(new Error(`RPC handshake timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+        clearTimeout(timer);
+        if (this.cancelHandshake === finishErr) this.cancelHandshake = null;
+        resolve(h);
+      };
 
       const finishErr = (err: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (this.cancelHandshake === finishErr) this.cancelHandshake = null;
         reject(err);
       };
 
+      this.cancelHandshake = finishErr;
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        finishErr(new Error(`RPC handshake timed out after ${timeoutMs}ms`));
+        if (this.connectGen === gen && this.ws === socket) {
+          this.disconnect();
+        }
+      }, timeoutMs);
+
       socket.onopen = () => {
-        socket.send(encodeFrame(Kind.Hello, encodeHello()));
-      };
-      socket.onerror = () => finishErr(new Error(`WebSocket connection failed (${wsUrl})`));
-      socket.onclose = (ev) => {
-        this.failPending(new Error(`WebSocket closed (${ev.code})`));
-        this.hello = null;
-        this.ws = null;
-        finishErr(new Error(`WebSocket closed before handshake (${ev.code})`));
-        this.emit("close");
-      };
-      socket.onmessage = (ev) => {
+        if (this.connectGen !== gen || this.ws !== socket) return;
         try {
-          const chunk = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : new Uint8Array(0);
-          this.onBytes(chunk, (h) => {
-            if (!settled) {
-              settled = true;
-              clearTimeout(timer);
-              resolve(h);
-            }
-          });
+          socket.send(encodeFrame(Kind.Hello, encodeHello()));
         } catch (err) {
           const error = err instanceof Error ? err : new Error(String(err));
           finishErr(error);
+          if (this.connectGen === gen && this.ws === socket) {
+            this.disconnect();
+          }
+        }
+      };
+      socket.onerror = () => {
+        if (this.connectGen !== gen || this.ws !== socket) return;
+        if (!settled) {
+          finishErr(new Error(`WebSocket connection failed (${wsUrl})`));
+          this.disconnect();
+        }
+      };
+      socket.onclose = (ev) => {
+        if (this.connectGen !== gen || this.ws !== socket) return;
+        const wasConnected = this.hello !== null;
+        this.ws = null;
+        this.hello = null;
+        this.rx = new Uint8Array(0);
+        this.failPending(new Error(`WebSocket closed (${ev.code})`));
+        finishErr(new Error(`WebSocket closed before handshake (${ev.code})`));
+        if (wasConnected) this.emit("close");
+      };
+      socket.onmessage = (ev) => {
+        if (this.connectGen !== gen || this.ws !== socket) return;
+        try {
+          const chunk = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : new Uint8Array(0);
+          this.onBytes(chunk, finishOk);
+        } catch (err) {
+          const error = err instanceof Error ? err : new Error(String(err));
+          const duringHandshake = !settled;
+          finishErr(error);
           this.failPending(error);
           this.disconnect();
-          if (this.listenerCount("error") > 0) this.emit("error", error);
+          if (!duringHandshake && this.listenerCount("error") > 0) {
+            this.emit("error", error);
+          }
         }
       };
     });
   }
 
   public disconnect(): void {
+    this.connectGen++;
+    if (this.connectAbort) {
+      const ac = this.connectAbort;
+      this.connectAbort = null;
+      ac.abort();
+    }
+    const cancel = this.cancelHandshake;
+    this.cancelHandshake = null;
     const s = this.ws;
     this.ws = null;
     this.hello = null;
@@ -146,6 +217,7 @@ export class Ra8RpcClient extends EventEmitter {
         // Ignore already-closed socket errors on teardown.
       }
     }
+    if (cancel) cancel(new Error("Client disconnected"));
     this.failPending(new Error("Client disconnected"));
   }
 
@@ -159,7 +231,13 @@ export class Ra8RpcClient extends EventEmitter {
         reject(new Error(`RPC method 0x${method.toString(16)} timed out`));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.ws!.send(frame);
+      try {
+        this.ws!.send(frame);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -206,7 +284,10 @@ export class Ra8RpcClient extends EventEmitter {
       this.rx = merged;
     }
     const { frames, remainder } = splitFrames(this.rx);
-    this.rx = remainder;
+    this.rx =
+      remainder.byteLength > 0 && remainder.buffer.byteLength > remainder.byteLength * 2
+        ? remainder.slice()
+        : remainder;
     for (const f of frames) {
       if (f.kind === Kind.Hello) {
         const h = decodeHello(f.payload);
