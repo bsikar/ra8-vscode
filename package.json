@@ -51,7 +51,7 @@
               "part": {
                 "type": "string",
                 "default": "ra8d2",
-                "description": "Target silicon or board alias (ra8d2, ra8p1, ra8e1, ra4t1, cortex-m85)."
+                "description": "Target silicon or board alias (ra8d2, ra8p1, ra8e1, ra4t1, hx6538, cortex-m85, cortex-m55, cortex-m33, or board aliases such as fpb-ra8e1, fpb-ra4t1, grove-vision-ai-v2)."
               },
               "port": {
                 "type": "number",
