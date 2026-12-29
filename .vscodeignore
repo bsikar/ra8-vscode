@@ -1,6 +1,10 @@
+.git/**
+.github/**
 docs/**
+node_modules/**
 src/**
 test/**
-.github/**
+dist/**/*.map
+package-lock.json
 tsconfig.json
 *.vsix

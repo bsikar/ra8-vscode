@@ -1,14 +1,29 @@
 /**
  * Minimal binary `fw_rpc` wire codecs for `ra8_emulator serve`
- * (matching `src/interfaces/rpc/session/rpc.zig` and `ext_wire.zig`).
+ * (matching `src/interfaces/rpc/session/rpc.zig`, `ext_wire.zig`,
+ * `coverage_handlers.zig`, and `lab_handlers.zig`).
  */
 
 export const HEADER_BYTES = 6;
 export const PROTOCOL_MAGIC = 0x52384152; // "RA8R" LE
 export const PROTOCOL_VERSION = 1;
-export const MAX_PAYLOAD = 16 * 1024 * 1024;
+/** Matches `rpc.zig` `max_payload` (1 MiB) + response envelope headroom. */
+export const MAX_PAYLOAD = 1_048_576 + 1024;
 /** Conservative threshold under `ra8-emulator` `ext_wire.max_blob` (~1 MiB) for raw RGBA8888 snapshots. */
 export const MAX_RAW_RGBA_SNAPSHOT_BYTES = 900_000;
+/** Maximum accepted display dimension on either axis (prevents OOM on malformed frames). */
+export const MAX_DISPLAY_DIM = 4096;
+/** Maximum bytes per `ConsoleInput` (`0x0136`) RPC call (`intervene.zig`). */
+export const MAX_CONSOLE_INPUT_BYTES = 4096;
+/** Default client capability mask (`rpc.zig` `0x0048_7FFF` | `transport_cap 0x8000`). */
+export const DEFAULT_HELLO_CAPS = 0x0048_ffff;
+/** Capability bit 26 indicating server assigned observer (read-only) role (`rpc.zig`). */
+export const OBSERVER_CAP = 1 << 26;
+
+export const UART_CHANNEL_ITM = 254;
+export const UART_CHANNEL_ALL = 255;
+
+const RFC6455_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 export enum Kind {
   Hello = 1,
@@ -88,12 +103,23 @@ export enum Method {
   ConsoleInput = 0x0136,
   Play = 0x0138,
   ResetImage = 0x013f,
+  CoverageSnapshot = 0x01ab,
+  CoverageReset = 0x01ac,
+  LabLogicSnapshot = 0x01ad,
+  LabAudioPoll = 0x01ae,
   DisplaySnapshot = 0x01d2,
+  UartTail = 0x01d8,
 }
 
 export enum DisplayFormat {
   Png = 0,
   Rgba8888 = 1,
+  Rgb565 = 2,
+}
+
+export enum LogicFormat {
+  Json = 0,
+  Vcd = 1,
 }
 
 export interface Hello {
@@ -138,6 +164,35 @@ export interface DisplaySnapshot {
   bytes: Uint8Array;
 }
 
+export interface CoverageSnapshot {
+  json: string;
+}
+
+export interface LabLogicSnapshot {
+  format: LogicFormat;
+  nowNs: bigint;
+  totalEvents: bigint;
+  returnedEvents: number;
+  truncated: boolean;
+  data: Uint8Array;
+}
+
+export interface LabAudioPoll {
+  sampleRate: number;
+  channels: number;
+  bitsPerSample: number;
+  nextSeq: bigint;
+  droppedSamples: bigint;
+  pcmLe16: Uint8Array;
+}
+
+export interface UartTailReply {
+  channel: number;
+  nextSeq: bigint;
+  dropped: bigint;
+  bytes: Uint8Array;
+}
+
 export interface UartEvent {
   core: Core;
   channel: number;
@@ -163,7 +218,94 @@ export interface BoardParts {
 const textEnc = new TextEncoder();
 const textDec = new TextDecoder();
 
+export function isObserverCaps(caps: number): boolean {
+  return ((caps >>> 0) & OBSERVER_CAP) !== 0;
+}
+
+export function isValidWsSubprotocolToken(token: string): boolean {
+  return token.length > 0 && RFC6455_TOKEN_RE.test(token);
+}
+
+export function buildAuthSubprotocols(
+  kind: "ticket" | "bearer",
+  secret: string
+): string[] | null {
+  const entry = `ra8-${kind}.${secret}`;
+  if (!isValidWsSubprotocolToken(entry)) return null;
+  return ["ra8-rpc", entry];
+}
+
+export function validateServeWsUrl(wsUrl: string): URL {
+  let u: URL;
+  try {
+    u = new URL(wsUrl.trim());
+  } catch {
+    throw new Error(`Invalid serve WebSocket URL: ${wsUrl}`);
+  }
+  if (u.protocol !== "ws:" && u.protocol !== "wss:") {
+    throw new Error(`Unsupported serve URL scheme "${u.protocol}" (expected ws: or wss:)`);
+  }
+  return u;
+}
+
+export function normalizePoolKey(wsUrl: string): string {
+  try {
+    return validateServeWsUrl(wsUrl).href;
+  } catch {
+    return wsUrl.trim();
+  }
+}
+
+export function validateWebWorkbenchUrl(rawUrl: string): URL {
+  let u: URL;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid web workbench URL: ${rawUrl}`);
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`Unsupported web workbench URL scheme "${u.protocol}" (expected http: or https:)`);
+  }
+  // Never propagate embedded credentials or auth query tokens into browser/iframe URLs.
+  u.username = "";
+  u.password = "";
+  for (const key of ["ticket", "token", "access_token", "auth", "bearer"]) {
+    u.searchParams.delete(key);
+  }
+  return u;
+}
+
+export function rgb565ToRgba(src: Uint8Array, pixelCount: number): Uint8Array {
+  const out = new Uint8Array(pixelCount * 4);
+  for (let i = 0; i < pixelCount; i++) {
+    const val = (src[i * 2] ?? 0) | ((src[i * 2 + 1] ?? 0) << 8);
+    const r5 = (val >> 11) & 0x1f;
+    const g6 = (val >> 5) & 0x3f;
+    const b5 = val & 0x1f;
+    const o = i * 4;
+    out[o] = (r5 << 3) | (r5 >> 2);
+    out[o + 1] = (g6 << 2) | (g6 >> 4);
+    out[o + 2] = (b5 << 3) | (b5 >> 2);
+    out[o + 3] = 255;
+  }
+  return out;
+}
+
+export function rgb565ToCssHex(rgb565: number): string {
+  const val = rgb565 & 0xffff;
+  const r5 = (val >> 11) & 0x1f;
+  const g6 = (val >> 5) & 0x3f;
+  const b5 = val & 0x1f;
+  const r = (r5 << 3) | (r5 >> 2);
+  const g = (g6 << 2) | (g6 >> 4);
+  const b = (b5 << 3) | (b5 >> 2);
+  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+}
+
 export function encodeFrame(kind: Kind, payload: Uint8Array): Uint8Array {
+  if (payload.length > MAX_PAYLOAD) {
+    throw new Error(`Oversize RPC frame: ${payload.length}`);
+  }
   const frame = new Uint8Array(HEADER_BYTES + payload.length);
   const view = new DataView(frame.buffer);
   view.setUint32(0, payload.length, true);
@@ -194,12 +336,12 @@ export function splitFrames(buffer: Uint8Array): {
   };
 }
 
-export function encodeHello(caps = 0x0000_ffff): Uint8Array {
+export function encodeHello(caps = DEFAULT_HELLO_CAPS): Uint8Array {
   const buf = new Uint8Array(10);
   const view = new DataView(buf.buffer);
   view.setUint32(0, PROTOCOL_MAGIC, true);
   view.setUint16(4, PROTOCOL_VERSION, true);
-  view.setUint32(6, caps, true);
+  view.setUint32(6, caps >>> 0, true);
   return buf;
 }
 
@@ -350,6 +492,9 @@ export function encodeSeek(target: string): Uint8Array {
 }
 
 export function encodeConsoleInput(core: Core, bytes: Uint8Array): Uint8Array {
+  if (bytes.length > MAX_CONSOLE_INPUT_BYTES) {
+    throw new Error(`ConsoleInput payload exceeds ${MAX_CONSOLE_INPUT_BYTES} bytes (${bytes.length})`);
+  }
   const buf = new Uint8Array(5 + bytes.length);
   const view = new DataView(buf.buffer);
   view.setUint8(0, core);
@@ -366,11 +511,18 @@ export function decodeDisplaySnapshot(data: Uint8Array): DisplaySnapshot {
   if (data.length < 29) throw new Error("Truncated DisplaySnapshot");
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const format = view.getUint8(0);
-  if (format !== DisplayFormat.Png && format !== DisplayFormat.Rgba8888) {
+  if (
+    format !== DisplayFormat.Png &&
+    format !== DisplayFormat.Rgba8888 &&
+    format !== DisplayFormat.Rgb565
+  ) {
     throw new Error(`Unknown DisplaySnapshot format: ${format}`);
   }
   const width = view.getUint32(1, true);
   const height = view.getUint32(5, true);
+  if (width > MAX_DISPLAY_DIM || height > MAX_DISPLAY_DIM) {
+    throw new Error(`DisplaySnapshot dimensions exceed limit: ${width}x${height}`);
+  }
   const frameSeq = view.getBigUint64(9, true);
   const virtualNs = view.getBigUint64(17, true);
   const byteLen = view.getUint32(25, true);
@@ -383,8 +535,25 @@ export function decodeDisplaySnapshot(data: Uint8Array): DisplaySnapshot {
         `Invalid RGBA8888 DisplaySnapshot byte length: got ${bytes.length}, expected ${expected} for ${width}x${height}`
       );
     }
+  } else if (format === DisplayFormat.Rgb565) {
+    const expected = width * height * 2;
+    if (bytes.length !== expected) {
+      throw new Error(
+        `Invalid RGB565 DisplaySnapshot byte length: got ${bytes.length}, expected ${expected} for ${width}x${height}`
+      );
+    }
   }
   return { format, width, height, frameSeq, virtualNs, bytes };
+}
+
+export function displaySnapshotToRgba(snap: DisplaySnapshot): Uint8Array | null {
+  if (snap.format === DisplayFormat.Rgba8888) {
+    return snap.bytes;
+  }
+  if (snap.format === DisplayFormat.Rgb565) {
+    return rgb565ToRgba(snap.bytes, snap.width * snap.height);
+  }
+  return null;
 }
 
 export function chooseSnapshotFormat(width: number, height: number, forcePng = false): DisplayFormat {
@@ -392,6 +561,107 @@ export function chooseSnapshotFormat(width: number, height: number, forcePng = f
   return width * height * 4 <= MAX_RAW_RGBA_SNAPSHOT_BYTES
     ? DisplayFormat.Rgba8888
     : DisplayFormat.Png;
+}
+
+export function decodeCoverageSnapshot(data: Uint8Array): CoverageSnapshot {
+  const off = { pos: 0 };
+  const raw = readSlice(data, off);
+  return { json: textDec.decode(raw) };
+}
+
+export function encodeLabLogicSnapshot(args?: {
+  sinceNs?: bigint;
+  untilNs?: bigint;
+  maxEvents?: number;
+  format?: LogicFormat;
+}): Uint8Array {
+  const buf = new Uint8Array(21);
+  const view = new DataView(buf.buffer);
+  view.setBigUint64(0, args?.sinceNs ?? 0n, true);
+  view.setBigUint64(8, args?.untilNs ?? 0n, true);
+  view.setUint32(16, (args?.maxEvents ?? 4096) >>> 0, true);
+  view.setUint8(20, args?.format ?? LogicFormat.Json);
+  return buf;
+}
+
+export function decodeLabLogicSnapshot(data: Uint8Array): LabLogicSnapshot {
+  if (data.length < 26) throw new Error("Truncated LabLogicSnapshot");
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const format = view.getUint8(0);
+  if (format !== LogicFormat.Json && format !== LogicFormat.Vcd) {
+    throw new Error(`Unknown LabLogicSnapshot format: ${format}`);
+  }
+  const nowNs = view.getBigUint64(1, true);
+  const totalEvents = view.getBigUint64(9, true);
+  const returnedEvents = view.getUint32(17, true);
+  const truncated = view.getUint8(21) !== 0;
+  const len = view.getUint32(22, true);
+  if (data.length < 26 + len) throw new Error("Truncated LabLogicSnapshot data");
+  return {
+    format,
+    nowNs,
+    totalEvents,
+    returnedEvents,
+    truncated,
+    data: data.subarray(26, 26 + len),
+  };
+}
+
+export function encodeLabAudioPoll(sinceSeq = 0n, maxSamples = 2048): Uint8Array {
+  const buf = new Uint8Array(12);
+  const view = new DataView(buf.buffer);
+  view.setBigUint64(0, sinceSeq, true);
+  view.setUint32(8, maxSamples >>> 0, true);
+  return buf;
+}
+
+export function decodeLabAudioPoll(data: Uint8Array): LabAudioPoll {
+  if (data.length < 26) throw new Error("Truncated LabAudioPoll");
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const sampleRate = view.getUint32(0, true);
+  const channels = view.getUint8(4);
+  const bitsPerSample = view.getUint8(5);
+  const nextSeq = view.getBigUint64(6, true);
+  const droppedSamples = view.getBigUint64(14, true);
+  const len = view.getUint32(22, true);
+  if (data.length < 26 + len) throw new Error("Truncated LabAudioPoll PCM payload");
+  return {
+    sampleRate,
+    channels,
+    bitsPerSample,
+    nextSeq,
+    droppedSamples,
+    pcmLe16: data.subarray(26, 26 + len),
+  };
+}
+
+export function encodeUartTail(
+  channel = UART_CHANNEL_ALL,
+  sinceSeq = 0n,
+  maxBytes = 16_384
+): Uint8Array {
+  const buf = new Uint8Array(13);
+  const view = new DataView(buf.buffer);
+  view.setUint8(0, channel & 0xff);
+  view.setBigUint64(1, sinceSeq, true);
+  view.setUint32(9, maxBytes >>> 0, true);
+  return buf;
+}
+
+export function decodeUartTail(data: Uint8Array): UartTailReply {
+  if (data.length < 21) throw new Error("Truncated UartTail reply");
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const channel = view.getUint8(0);
+  const nextSeq = view.getBigUint64(1, true);
+  const dropped = view.getBigUint64(9, true);
+  const len = view.getUint32(17, true);
+  if (data.length < 21 + len) throw new Error("Truncated UartTail bytes");
+  return {
+    channel,
+    nextSeq,
+    dropped,
+    bytes: data.subarray(21, 21 + len),
+  };
 }
 
 export function decodeDirtyRect(data: Uint8Array): DirtyRect {
@@ -477,23 +747,25 @@ export function decodeBoardParts(data: Uint8Array): BoardParts {
 }
 
 export function dirtyRectToRgba(rect: DirtyRect): Uint8Array {
+  if (
+    !Number.isInteger(rect.width) ||
+    !Number.isInteger(rect.height) ||
+    rect.width < 0 ||
+    rect.height < 0 ||
+    rect.width > MAX_DISPLAY_DIM ||
+    rect.height > MAX_DISPLAY_DIM
+  ) {
+    throw new Error(
+      `Invalid DirtyRect dimensions: ${rect.width}x${rect.height} (max ${MAX_DISPLAY_DIM}x${MAX_DISPLAY_DIM})`
+    );
+  }
   const count = rect.width * rect.height;
-  const out = new Uint8Array(count * 4);
   const src = rect.pixels;
   if (src.length === count * 2) {
-    // RGB565 LE with exact integer bit-replication to RGB888
-    for (let i = 0; i < count; i++) {
-      const val = (src[i * 2] ?? 0) | ((src[i * 2 + 1] ?? 0) << 8);
-      const r5 = (val >> 11) & 0x1f;
-      const g6 = (val >> 5) & 0x3f;
-      const b5 = val & 0x1f;
-      const o = i * 4;
-      out[o] = (r5 << 3) | (r5 >> 2);
-      out[o + 1] = (g6 << 2) | (g6 >> 4);
-      out[o + 2] = (b5 << 3) | (b5 >> 2);
-      out[o + 3] = 255;
-    }
-  } else if (src.length === count * 4) {
+    return rgb565ToRgba(src, count);
+  }
+  const out = new Uint8Array(count * 4);
+  if (src.length === count * 4) {
     out.set(src);
   } else if (src.length === count * 3) {
     for (let i = 0; i < count; i++) {
@@ -518,11 +790,16 @@ export function dirtyRectToRgba(rect: DirtyRect): Uint8Array {
   return out;
 }
 
-/** Build the HTTP `/auth/ws-ticket` endpoint URL from a `ws://` or `wss://` URL. */
+/**
+ * Build the HTTP `/auth/ws-ticket` endpoint URL from a `ws://` or `wss://` URL,
+ * validating the scheme and preserving any reverse-proxy base path.
+ */
 export function ticketEndpointFor(wsUrl: string, observer = false): string {
-  const u = new URL(wsUrl);
+  const u = validateServeWsUrl(wsUrl);
   u.protocol = u.protocol === "wss:" ? "https:" : "http:";
-  u.pathname = "/auth/ws-ticket";
+  const stripped = u.pathname.replace(/\/+$/, "").replace(/\/(?:ws|rpc)$/i, "");
+  u.pathname = `${stripped}/auth/ws-ticket`;
   u.search = observer ? "?role=observer" : "";
+  u.hash = "";
   return u.toString();
 }

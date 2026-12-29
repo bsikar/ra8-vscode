@@ -3,12 +3,17 @@ import {
   AppCode,
   type BoardParts,
   Core,
+  type CoverageSnapshot,
   Direction,
   type DirtyRect,
   DisplayFormat,
   type DisplaySnapshot,
   type Hello,
   Kind,
+  type LabAudioPoll,
+  type LabLogicSnapshot,
+  type LogicFormat,
+  MAX_CONSOLE_INPUT_BYTES,
   Method,
   PROTOCOL_MAGIC,
   PROTOCOL_VERSION,
@@ -16,31 +21,44 @@ import {
   RunMode,
   type SessionEvent,
   Topic,
+  UART_CHANNEL_ALL,
   type UartEvent,
+  type UartTailReply,
+  buildAuthSubprotocols,
   decodeBoardParts,
+  decodeCoverageSnapshot,
   decodeDirtyRect,
   decodeDisplaySnapshot,
   decodeEvent,
   decodeFault,
   decodeHello,
+  decodeLabAudioPoll,
+  decodeLabLogicSnapshot,
   decodeNow,
   decodeResponse,
   decodeSessionEvent,
   decodeUart,
+  decodeUartTail,
   encodeConsoleInput,
   encodeCoreOnly,
   encodeDisplaySnapshot,
   encodeFrame,
   encodeHello,
   encodeInput,
+  encodeLabAudioPoll,
+  encodeLabLogicSnapshot,
   encodePlay,
   encodeRequest,
   encodeRun,
   encodeSeek,
   encodeSubscribe,
+  encodeUartTail,
   faultCodeName,
+  isObserverCaps,
+  normalizePoolKey,
   splitFrames,
   ticketEndpointFor,
+  validateServeWsUrl,
 } from "./wire";
 
 interface PendingCall {
@@ -59,9 +77,28 @@ export class RpcError extends Error {
   }
 }
 
+export class AuthRequiredError extends Error {
+  public readonly status?: number;
+
+  public constructor(message: string, status?: number) {
+    super(message);
+    this.name = "AuthRequiredError";
+    this.status = status;
+  }
+}
+
+export interface ConnectOptions {
+  bearerToken?: string;
+  observer?: boolean;
+  timeoutMs?: number;
+  /** Prefer `Sec-WebSocket-Protocol: ra8-rpc, ra8-bearer.<token>` directly instead of `/auth/ws-ticket`. */
+  useBearerSubprotocol?: boolean;
+}
+
 /**
  * Thin WebSocket RPC client for `ra8_emulator serve`.
- * Supports `POST /auth/ws-ticket` bearer-token exchange (token kept in memory only).
+ * Supports `POST /auth/ws-ticket` bearer-token exchange and `Sec-WebSocket-Protocol: ra8-rpc, ra8-bearer.<tok>`
+ * (token kept in memory only).
  */
 export class Ra8RpcClient extends EventEmitter {
   private ws: WebSocket | null = null;
@@ -77,56 +114,93 @@ export class Ra8RpcClient extends EventEmitter {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN && this.hello !== null;
   }
 
-  public async connect(
-    wsUrl: string,
-    opts?: { bearerToken?: string; observer?: boolean; timeoutMs?: number }
-  ): Promise<Hello> {
+  public get isObserver(): boolean {
+    return this.hello !== null && isObserverCaps(this.hello.caps);
+  }
+
+  public async connect(wsUrl: string, opts?: ConnectOptions): Promise<Hello> {
     this.disconnect();
+    if (typeof globalThis.WebSocket !== "function") {
+      throw new Error("Global WebSocket API is unavailable in this host runtime");
+    }
+    const parsedUrl = validateServeWsUrl(wsUrl);
     const gen = this.connectGen;
     const timeoutMs = opts?.timeoutMs ?? 5000;
-    let targetUrl = wsUrl;
+    let targetUrl = parsedUrl.toString();
+    let protocols: string[] | undefined;
+
     if (opts?.bearerToken) {
-      const endpoint = ticketEndpointFor(wsUrl, Boolean(opts.observer));
-      const ac = new AbortController();
-      this.connectAbort = ac;
-      let timedOut = false;
-      const fetchTimer = setTimeout(() => {
-        timedOut = true;
-        ac.abort();
-      }, timeoutMs);
-      try {
-        const resp = await fetch(endpoint, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${opts.bearerToken}` },
-          signal: ac.signal,
-        });
-        if (this.connectGen !== gen) {
-          throw new Error("Client disconnected");
+      if (opts.useBearerSubprotocol) {
+        const sub = buildAuthSubprotocols("bearer", opts.bearerToken);
+        if (!sub) {
+          throw new Error("Bearer token contains characters invalid for Sec-WebSocket-Protocol");
         }
-        if (!resp.ok) throw new Error(`Auth ticket exchange failed (HTTP ${resp.status})`);
-        const body = (await resp.json()) as { ticket?: string };
-        if (this.connectGen !== gen) {
-          throw new Error("Client disconnected");
+        protocols = sub;
+        if (opts.observer) {
+          const u = new URL(targetUrl);
+          u.searchParams.set("role", "observer");
+          targetUrl = u.toString();
         }
-        if (!body.ticket) throw new Error("Auth ticket response missing ticket");
-        const u = new URL(wsUrl);
-        u.searchParams.set("ticket", body.ticket);
-        if (opts.observer) u.searchParams.set("role", "observer");
-        targetUrl = u.toString();
-      } catch (err) {
-        if (this.connectGen !== gen) {
-          throw new Error("Client disconnected");
+      } else {
+        const endpoint = ticketEndpointFor(targetUrl, Boolean(opts.observer));
+        const ac = new AbortController();
+        this.connectAbort = ac;
+        let timedOut = false;
+        const fetchTimer = setTimeout(() => {
+          timedOut = true;
+          ac.abort();
+        }, timeoutMs);
+        try {
+          const resp = await fetch(endpoint, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${opts.bearerToken}` },
+            signal: ac.signal,
+          });
+          if (this.connectGen !== gen) {
+            throw new Error("Client disconnected");
+          }
+          if (resp.status === 401 || resp.status === 403) {
+            throw new AuthRequiredError(`Auth ticket exchange rejected (HTTP ${resp.status})`, resp.status);
+          }
+          if (resp.status === 404 || resp.status === 405) {
+            // Fall back to RFC 6455 subprotocol bearer auth if server omits `/auth/ws-ticket`.
+            const sub = buildAuthSubprotocols("bearer", opts.bearerToken);
+            if (!sub) {
+              throw new Error(`Auth ticket endpoint unavailable (HTTP ${resp.status}) and token is not valid for subprotocol auth`);
+            }
+            protocols = sub;
+            if (opts.observer) {
+              const u = new URL(targetUrl);
+              u.searchParams.set("role", "observer");
+              targetUrl = u.toString();
+            }
+          } else {
+            if (!resp.ok) throw new Error(`Auth ticket exchange failed (HTTP ${resp.status})`);
+            const body = (await resp.json()) as { ticket?: string };
+            if (this.connectGen !== gen) {
+              throw new Error("Client disconnected");
+            }
+            if (!body.ticket) throw new Error("Auth ticket response missing ticket");
+            const u = new URL(targetUrl);
+            u.searchParams.set("ticket", body.ticket);
+            if (opts.observer) u.searchParams.set("role", "observer");
+            targetUrl = u.toString();
+          }
+        } catch (err) {
+          if (this.connectGen !== gen) {
+            throw new Error("Client disconnected");
+          }
+          if (timedOut) {
+            throw new Error(`Auth ticket exchange timed out after ${timeoutMs}ms`);
+          }
+          throw err;
+        } finally {
+          clearTimeout(fetchTimer);
+          if (this.connectAbort === ac) this.connectAbort = null;
         }
-        if (timedOut) {
-          throw new Error(`Auth ticket exchange timed out after ${timeoutMs}ms`);
-        }
-        throw err;
-      } finally {
-        clearTimeout(fetchTimer);
-        if (this.connectAbort === ac) this.connectAbort = null;
       }
     } else if (opts?.observer) {
-      const u = new URL(wsUrl);
+      const u = new URL(targetUrl);
       u.searchParams.set("role", "observer");
       targetUrl = u.toString();
     }
@@ -136,7 +210,7 @@ export class Ra8RpcClient extends EventEmitter {
     }
 
     return new Promise<Hello>((resolve, reject) => {
-      const socket = new WebSocket(targetUrl);
+      const socket = protocols ? new WebSocket(targetUrl, protocols) : new WebSocket(targetUrl);
       socket.binaryType = "arraybuffer";
       this.ws = socket;
       let settled = false;
@@ -193,7 +267,11 @@ export class Ra8RpcClient extends EventEmitter {
         this.hello = null;
         this.rx = new Uint8Array(0);
         this.failPending(new Error(`WebSocket closed (${ev.code})`));
-        finishErr(new Error(`WebSocket closed before handshake (${ev.code})`));
+        if (ev.code === 1008 || ev.code === 4401 || ev.code === 4403) {
+          finishErr(new AuthRequiredError(`Authentication required (WebSocket close ${ev.code})`, 401));
+        } else {
+          finishErr(new Error(`WebSocket closed before handshake (${ev.code})`));
+        }
         if (wasConnected) this.emit("close");
       };
       socket.onmessage = (ev) => {
@@ -294,6 +372,97 @@ export class Ra8RpcClient extends EventEmitter {
     }
   }
 
+  public async getCoverageSnapshot(core = Core.Cpu0, timeoutMs = 5000): Promise<CoverageSnapshot | null> {
+    try {
+      return decodeCoverageSnapshot(
+        await this.call(Method.CoverageSnapshot, encodeCoreOnly(core), timeoutMs)
+      );
+    } catch (err) {
+      if (
+        err instanceof RpcError &&
+        (err.code === AppCode.Refused || err.code === RpcCode.UnknownMethod)
+      ) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  public async resetCoverage(core = Core.Cpu0, timeoutMs = 5000): Promise<boolean> {
+    try {
+      await this.call(Method.CoverageReset, encodeCoreOnly(core), timeoutMs);
+      return true;
+    } catch (err) {
+      if (
+        err instanceof RpcError &&
+        (err.code === AppCode.Refused || err.code === RpcCode.UnknownMethod)
+      ) {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  public async getLabLogicSnapshot(
+    args?: { sinceNs?: bigint; untilNs?: bigint; maxEvents?: number; format?: LogicFormat },
+    timeoutMs = 5000
+  ): Promise<LabLogicSnapshot | null> {
+    try {
+      return decodeLabLogicSnapshot(
+        await this.call(Method.LabLogicSnapshot, encodeLabLogicSnapshot(args), timeoutMs)
+      );
+    } catch (err) {
+      if (
+        err instanceof RpcError &&
+        (err.code === AppCode.Refused || err.code === RpcCode.UnknownMethod)
+      ) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  public async pollLabAudio(
+    sinceSeq = 0n,
+    maxSamples = 2048,
+    timeoutMs = 5000
+  ): Promise<LabAudioPoll | null> {
+    try {
+      return decodeLabAudioPoll(
+        await this.call(Method.LabAudioPoll, encodeLabAudioPoll(sinceSeq, maxSamples), timeoutMs)
+      );
+    } catch (err) {
+      if (
+        err instanceof RpcError &&
+        (err.code === AppCode.Refused || err.code === RpcCode.UnknownMethod)
+      ) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  public async getUartTail(
+    channel = UART_CHANNEL_ALL,
+    sinceSeq = 0n,
+    maxBytes = 16_384,
+    timeoutMs = 5000
+  ): Promise<UartTailReply | null> {
+    try {
+      return decodeUartTail(
+        await this.call(Method.UartTail, encodeUartTail(channel, sinceSeq, maxBytes), timeoutMs)
+      );
+    } catch (err) {
+      if (
+        err instanceof RpcError &&
+        (err.code === AppCode.Refused || err.code === RpcCode.UnknownMethod)
+      ) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
   public async now(core = Core.Cpu0): Promise<bigint> {
     return decodeNow(await this.call(Method.Now, encodeCoreOnly(core)));
   }
@@ -303,7 +472,12 @@ export class Ra8RpcClient extends EventEmitter {
       try {
         return await this.call(Method.Play, encodePlay(Direction.Fwd, 0n));
       } catch (err) {
-        if (!(err instanceof RpcError) || err.code !== RpcCode.UnknownMethod) throw err;
+        if (
+          !(err instanceof RpcError) ||
+          (err.code !== RpcCode.UnknownMethod && err.code !== AppCode.Refused)
+        ) {
+          throw err;
+        }
       }
     }
     return this.call(Method.Run, encodeRun(Core.Cpu0, RunMode.Cont, budget));
@@ -314,7 +488,9 @@ export class Ra8RpcClient extends EventEmitter {
     await this.call(Method.Pause, encodeCoreOnly(Core.Cpu0));
   }
 
-  public reset(): Promise<Uint8Array> {
+  public async reset(): Promise<Uint8Array> {
+    // `ResetImage` (`0x013F`) refuses (`AppCode.Refused`) while a transport playback job is running.
+    await this.pause().catch(() => undefined);
     return this.call(Method.ResetImage, encodeCoreOnly(Core.Cpu0));
   }
 
@@ -326,8 +502,16 @@ export class Ra8RpcClient extends EventEmitter {
     return this.call(Method.Input, encodeInput(args));
   }
 
-  public sendUart(bytes: Uint8Array, core = Core.Cpu0): Promise<Uint8Array> {
-    return this.call(Method.ConsoleInput, encodeConsoleInput(core, bytes));
+  public async sendUart(bytes: Uint8Array, core = Core.Cpu0): Promise<Uint8Array> {
+    if (bytes.length <= MAX_CONSOLE_INPUT_BYTES) {
+      return this.call(Method.ConsoleInput, encodeConsoleInput(core, bytes));
+    }
+    let last: Uint8Array = new Uint8Array(0);
+    for (let off = 0; off < bytes.length; off += MAX_CONSOLE_INPUT_BYTES) {
+      const chunk = bytes.subarray(off, Math.min(off + MAX_CONSOLE_INPUT_BYTES, bytes.length));
+      last = await this.call(Method.ConsoleInput, encodeConsoleInput(core, chunk));
+    }
+    return last;
   }
 
   private onBytes(chunk: Uint8Array, onHello: (h: Hello) => void): void {
@@ -345,7 +529,14 @@ export class Ra8RpcClient extends EventEmitter {
         ? remainder.slice()
         : remainder;
     for (const f of frames) {
-      if (f.kind === Kind.Hello) {
+      if (f.kind === Kind.Fault) {
+        const fault = decodeFault(f.payload);
+        throw new Error(`RPC fault: ${faultCodeName(fault.code)} (code=${fault.code}, peer v=${fault.version})`);
+      }
+      if (this.hello === null) {
+        if (f.kind !== Kind.Hello) {
+          throw new Error(`Protocol error: expected Hello before frame kind ${f.kind}`);
+        }
         const h = decodeHello(f.payload);
         if (h.magic !== PROTOCOL_MAGIC || h.version !== PROTOCOL_VERSION) {
           throw new Error(`Protocol mismatch (magic=0x${h.magic.toString(16)}, v=${h.version})`);
@@ -353,6 +544,10 @@ export class Ra8RpcClient extends EventEmitter {
         this.hello = h;
         onHello(h);
         this.emit("connected", h);
+        continue;
+      }
+      if (f.kind === Kind.Hello) {
+        throw new Error("Protocol error: unexpected duplicate Hello");
       } else if (f.kind === Kind.Response) {
         const r = decodeResponse(f.payload);
         const wait = this.pending.get(r.id);
@@ -366,9 +561,6 @@ export class Ra8RpcClient extends EventEmitter {
         if (ev.topic === Topic.LcdDirty) this.emit("lcd", decodeDirtyRect(ev.payload) as DirtyRect);
         else if (ev.topic === Topic.Uart) this.emit("uart", decodeUart(ev.payload) as UartEvent);
         else if (ev.topic === Topic.Session) this.emit("session", decodeSessionEvent(ev.payload) as SessionEvent);
-      } else if (f.kind === Kind.Fault) {
-        const fault = decodeFault(f.payload);
-        throw new Error(`RPC fault: ${faultCodeName(fault.code)} (code=${fault.code}, peer v=${fault.version})`);
       }
     }
   }
@@ -389,17 +581,18 @@ interface SharedRpcEntry {
 }
 
 /**
- * Ref-counted pool keyed by wsUrl so co-open views (Board Panel + UART Console)
+ * Ref-counted pool keyed by normalized `wsUrl` so co-open views (Board Panel + UART Console)
  * share one controller WebSocket instead of demoting the second client to observer.
  */
 export class SharedRpcPool {
   private readonly entries = new Map<string, SharedRpcEntry>();
 
   public acquire(wsUrl: string): Ra8RpcClient {
-    let entry = this.entries.get(wsUrl);
+    const key = normalizePoolKey(wsUrl);
+    let entry = this.entries.get(key);
     if (!entry) {
       entry = { client: new Ra8RpcClient(), refs: 0, connectPromise: null };
-      this.entries.set(wsUrl, entry);
+      this.entries.set(key, entry);
     }
     entry.refs++;
     return entry.client;
@@ -407,9 +600,10 @@ export class SharedRpcPool {
 
   public async ensureConnected(
     wsUrl: string,
-    opts?: { bearerToken?: string; observer?: boolean; timeoutMs?: number; force?: boolean }
+    opts?: ConnectOptions & { force?: boolean }
   ): Promise<Hello | null> {
-    const entry = this.entries.get(wsUrl);
+    const key = normalizePoolKey(wsUrl);
+    const entry = this.entries.get(key);
     if (!entry) return null;
     if (!opts?.force && entry.client.connected) return null;
     if (opts?.force || !entry.connectPromise) {
@@ -422,11 +616,12 @@ export class SharedRpcPool {
   }
 
   public release(wsUrl: string): void {
-    const entry = this.entries.get(wsUrl);
+    const key = normalizePoolKey(wsUrl);
+    const entry = this.entries.get(key);
     if (!entry) return;
     entry.refs--;
     if (entry.refs <= 0) {
-      this.entries.delete(wsUrl);
+      this.entries.delete(key);
       entry.connectPromise = null;
       entry.client.disconnect();
     }

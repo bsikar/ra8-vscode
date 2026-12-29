@@ -5,10 +5,42 @@ import { DapCapabilityStore } from "./dap-capabilities";
 import {
   buildDapArgs,
   buildStepBackArgs,
+  terminateProcess,
+  validateAttachConfig,
   waitForDapReady,
 } from "./dap-launch";
 import { sharedRpcPool } from "./rpc-client";
 import { openUartTerminal } from "./uart-terminal";
+import { type WebOpenMode, openWebWorkbench } from "./web-workbench";
+import { validateServeWsUrl } from "./wire";
+
+class Ra8DebugConfigurationProvider implements vscode.DebugConfigurationProvider {
+  public resolveDebugConfiguration(
+    folder: vscode.WorkspaceFolder | undefined,
+    config: vscode.DebugConfiguration
+  ): vscode.ProviderResult<vscode.DebugConfiguration> {
+    if (!config.type && !config.request && !config.name) {
+      return undefined;
+    }
+    if (config.request === "attach") {
+      if (config.port === undefined) config.port = 4711;
+      if (config.host === undefined) config.host = "127.0.0.1";
+      if (config.stopOnEntry === undefined) config.stopOnEntry = true;
+      return config;
+    }
+    if (!vscode.workspace.isTrusted) {
+      void vscode.window.showErrorMessage(
+        "Launching ra8_emulator requires a trusted workspace. Trust this workspace or attach to an already-running DAP server."
+      );
+      return undefined;
+    }
+    if (config.part === undefined) config.part = "ra8d2";
+    if (config.port === undefined) config.port = 0;
+    if (config.stopOnEntry === undefined) config.stopOnEntry = true;
+    if (config.cwd === undefined && folder) config.cwd = folder.uri.fsPath;
+    return config;
+  }
+}
 
 class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vscode.Disposable {
   private readonly procs = new Map<string, ChildProcess>();
@@ -17,11 +49,16 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
     session: vscode.DebugSession
   ): Promise<vscode.DebugAdapterDescriptor> {
     const cfg = session.configuration;
-    const port = Number(cfg["port"] ?? 4711);
-    const host = String(cfg["host"] ?? "127.0.0.1");
 
     if (cfg["request"] === "attach") {
+      const { host, port } = validateAttachConfig({ host: cfg["host"], port: cfg["port"] });
       return new vscode.DebugAdapterServer(port, host);
+    }
+
+    if (!vscode.workspace.isTrusted) {
+      throw new Error(
+        "Launching ra8_emulator requires a trusted workspace. Trust this workspace or use request: 'attach'."
+      );
     }
 
     const emuBin =
@@ -35,8 +72,12 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
       boardProfile: cfg["boardProfile"],
     });
     const requestedPort = Number(args[args.length - 1]);
+    const cwd =
+      typeof cfg["cwd"] === "string" && cfg["cwd"].trim().length > 0
+        ? cfg["cwd"].trim()
+        : session.workspaceFolder?.uri.fsPath;
 
-    const proc = spawn(emuBin, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const proc = spawn(emuBin, args, { cwd, stdio: ["ignore", "ignore", "pipe"] });
     this.procs.set(session.id, proc);
     proc.once("error", () => this.procs.delete(session.id));
     proc.once("exit", () => this.procs.delete(session.id));
@@ -55,29 +96,42 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
     const proc = this.procs.get(sessionId);
     if (!proc) return;
     this.procs.delete(sessionId);
-    proc.kill();
+    terminateProcess(proc, 1500);
   }
 
   public dispose(): void {
-    for (const proc of this.procs.values()) proc.kill();
+    for (const proc of this.procs.values()) terminateProcess(proc, 1500);
     this.procs.clear();
   }
 }
 
-async function promptTokenIfNonLoopback(wsUrl: string): Promise<string | undefined> {
-  try {
-    const host = new URL(wsUrl).hostname.toLowerCase();
-    if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") {
-      return undefined;
-    }
-  } catch {
-    return undefined;
-  }
+function isLoopbackWsUrl(wsUrl: string): boolean {
+  const host = validateServeWsUrl(wsUrl).hostname.toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+/**
+ * Prompt for a bearer token. Returns:
+ * - `undefined` if user pressed Escape (cancel action)
+ * - `""` if user left blank (proceed unauthenticated)
+ * - non-empty string for bearer token (kept in memory only)
+ */
+async function promptForBearerToken(wsUrl: string, reason?: string): Promise<string | undefined> {
+  const prefix = reason ? `${reason} — ` : "";
   return vscode.window.showInputBox({
-    prompt: `Bearer token for ${wsUrl} (kept in memory only, leave blank if unauthenticated)`,
+    prompt: `${prefix}Bearer token for ${wsUrl} (kept in memory only, leave blank if unauthenticated)`,
     password: true,
     ignoreFocusOut: true,
   });
+}
+
+async function resolveInitialToken(wsUrl: string): Promise<{ cancelled: boolean; token?: string }> {
+  if (isLoopbackWsUrl(wsUrl)) {
+    return { cancelled: false, token: undefined };
+  }
+  const entered = await promptForBearerToken(wsUrl);
+  if (entered === undefined) return { cancelled: true };
+  return { cancelled: false, token: entered || undefined };
 }
 
 function activeRa8Target(): { session: vscode.DebugSession; threadId: number } | null {
@@ -125,6 +179,7 @@ async function runReverseRequest(
 
 export function activate(context: vscode.ExtensionContext): void {
   const factory = new Ra8DebugAdapterFactory();
+  const configProvider = new Ra8DebugConfigurationProvider();
   const capabilityStore = new DapCapabilityStore();
 
   const trackerFactory: vscode.DebugAdapterTrackerFactory = {
@@ -155,6 +210,7 @@ export function activate(context: vscode.ExtensionContext): void {
         sharedRpcPool.disposeAll();
       },
     },
+    vscode.debug.registerDebugConfigurationProvider("ra8", configProvider),
     vscode.debug.registerDebugAdapterDescriptorFactory("ra8", factory),
     vscode.debug.registerDebugAdapterTrackerFactory("ra8", trackerFactory),
     vscode.debug.onDidChangeActiveDebugSession((s) => syncStepBackContext(capabilityStore, s)),
@@ -164,14 +220,37 @@ export function activate(context: vscode.ExtensionContext): void {
       syncStepBackContext(capabilityStore);
     }),
     vscode.commands.registerCommand("ra8.openBoard", async () => {
-      const wsUrl = vscode.workspace.getConfiguration("ra8").get<string>("serveUrl", "ws://127.0.0.1:4567");
-      const token = await promptTokenIfNonLoopback(wsUrl);
-      BoardPanel.open(wsUrl, token || undefined);
+      try {
+        const wsUrl = vscode.workspace.getConfiguration("ra8").get<string>("serveUrl", "ws://127.0.0.1:4567");
+        const { cancelled, token } = await resolveInitialToken(wsUrl);
+        if (cancelled) return;
+        BoardPanel.open(wsUrl, token, promptForBearerToken);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`RA8 Board: ${msg}`);
+      }
     }),
     vscode.commands.registerCommand("ra8.openUart", async () => {
-      const wsUrl = vscode.workspace.getConfiguration("ra8").get<string>("serveUrl", "ws://127.0.0.1:4567");
-      const token = await promptTokenIfNonLoopback(wsUrl);
-      openUartTerminal(wsUrl, token || undefined);
+      try {
+        const wsUrl = vscode.workspace.getConfiguration("ra8").get<string>("serveUrl", "ws://127.0.0.1:4567");
+        const { cancelled, token } = await resolveInitialToken(wsUrl);
+        if (cancelled) return;
+        openUartTerminal(wsUrl, token, (url) => promptForBearerToken(url, "Authentication required"));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`RA8 UART: ${msg}`);
+      }
+    }),
+    vscode.commands.registerCommand("ra8.openWebWorkbench", async () => {
+      try {
+        const cfg = vscode.workspace.getConfiguration("ra8");
+        const webUrl = cfg.get<string>("webUrl", "http://127.0.0.1:4567");
+        const mode = cfg.get<WebOpenMode>("webOpenMode", "external");
+        await openWebWorkbench(webUrl, mode);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`RA8 Web Workbench: ${msg}`);
+      }
     }),
     vscode.commands.registerCommand("ra8.stepBack", async (granularityOrContext?: unknown) => {
       const target = activeRa8Target();

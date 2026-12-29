@@ -11,14 +11,18 @@ const {
   Core,
   DisplayFormat,
   Kind,
+  MAX_DISPLAY_DIM,
   Method,
   RpcCode,
   chooseSnapshotFormat,
   decodeDisplaySnapshot,
+  dirtyRectToRgba,
+  displaySnapshotToRgba,
   encodeDisplaySnapshot,
   encodeFrame,
   encodeHello,
   isGrayscaleDirtyRect,
+  rgb565ToCssHex,
 } = wire;
 
 function encodeDisplaySnapshotReply({ format, width, height, frameSeq, virtualNs, bytes }) {
@@ -117,10 +121,11 @@ async function withMockWsServer(onUpgrade, fn) {
   }
 }
 
-test("0x01D2 DisplaySnapshot wire codecs round-trip PNG and color RGBA8888", () => {
+test("0x01D2 DisplaySnapshot wire codecs round-trip PNG, RGBA8888, RGB565, and enforce bounds", () => {
   assert.equal(Method.DisplaySnapshot, 0x01d2);
   assert.equal(DisplayFormat.Png, 0);
   assert.equal(DisplayFormat.Rgba8888, 1);
+  assert.equal(DisplayFormat.Rgb565, 2);
   assert.equal(AppCode.Refused, 0x0100);
   assert.equal(AppCode.TooLong, 0x0102);
   assert.equal(AppCode.NoSession, 0x0104);
@@ -128,6 +133,7 @@ test("0x01D2 DisplaySnapshot wire codecs round-trip PNG and color RGBA8888", () 
   assert.deepEqual(Array.from(encodeDisplaySnapshot()), [0]);
   assert.deepEqual(Array.from(encodeDisplaySnapshot(DisplayFormat.Png)), [0]);
   assert.deepEqual(Array.from(encodeDisplaySnapshot(DisplayFormat.Rgba8888)), [1]);
+  assert.deepEqual(Array.from(encodeDisplaySnapshot(DisplayFormat.Rgb565)), [2]);
 
   const fakePng = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
   const pngSnap = decodeDisplaySnapshot(
@@ -146,6 +152,7 @@ test("0x01D2 DisplaySnapshot wire codecs round-trip PNG and color RGBA8888", () 
   assert.equal(pngSnap.frameSeq, 7n);
   assert.equal(pngSnap.virtualNs, 987_654_321n);
   assert.deepEqual(Array.from(pngSnap.bytes), Array.from(fakePng));
+  assert.equal(displaySnapshotToRgba(pngSnap), null);
 
   // Distinct RGB channels (red + teal pixels) must survive intact.
   const rgbaPixels = Uint8Array.from([255, 0, 0, 255, 0, 200, 128, 255]);
@@ -160,16 +167,31 @@ test("0x01D2 DisplaySnapshot wire codecs round-trip PNG and color RGBA8888", () 
     })
   );
   assert.equal(rawSnap.format, DisplayFormat.Rgba8888);
-  assert.equal(rawSnap.width, 2);
-  assert.equal(rawSnap.height, 1);
-  assert.deepEqual(Array.from(rawSnap.bytes), Array.from(rgbaPixels));
+  assert.deepEqual(Array.from(displaySnapshotToRgba(rawSnap)), Array.from(rgbaPixels));
+
+  // RGB565 red pixel (0xF800 -> lo=0x00, hi=0xF8)
+  const rgb565Snap = decodeDisplaySnapshot(
+    encodeDisplaySnapshotReply({
+      format: DisplayFormat.Rgb565,
+      width: 1,
+      height: 1,
+      frameSeq: 9n,
+      virtualNs: 2_000_000n,
+      bytes: Uint8Array.from([0x00, 0xf8]),
+    })
+  );
+  assert.deepEqual(Array.from(displaySnapshotToRgba(rgb565Snap)), [255, 0, 0, 255]);
+
+  assert.equal(rgb565ToCssHex(0xf800), "#ff0000");
+  assert.equal(rgb565ToCssHex(0x07e0), "#00ff00");
+  assert.equal(rgb565ToCssHex(0x001f), "#0000ff");
 
   assert.throws(() => decodeDisplaySnapshot(new Uint8Array(28)), /Truncated DisplaySnapshot/);
   assert.throws(
     () =>
       decodeDisplaySnapshot(
         encodeDisplaySnapshotReply({
-          format: 2,
+          format: 99,
           width: 1,
           height: 1,
           frameSeq: 1n,
@@ -178,6 +200,20 @@ test("0x01D2 DisplaySnapshot wire codecs round-trip PNG and color RGBA8888", () 
         })
       ),
     /Unknown DisplaySnapshot format/
+  );
+  assert.throws(
+    () =>
+      decodeDisplaySnapshot(
+        encodeDisplaySnapshotReply({
+          format: DisplayFormat.Png,
+          width: MAX_DISPLAY_DIM + 1,
+          height: 1,
+          frameSeq: 1n,
+          virtualNs: 0n,
+          bytes: fakePng,
+        })
+      ),
+    /DisplaySnapshot dimensions exceed limit/
   );
   assert.throws(
     () =>
@@ -192,6 +228,19 @@ test("0x01D2 DisplaySnapshot wire codecs round-trip PNG and color RGBA8888", () 
         })
       ),
     /Invalid RGBA8888 DisplaySnapshot byte length/
+  );
+  assert.throws(
+    () =>
+      dirtyRectToRgba({
+        core: Core.Cpu0,
+        x: 0,
+        y: 0,
+        width: MAX_DISPLAY_DIM + 1,
+        height: 1,
+        virtualNs: 0n,
+        pixels: new Uint8Array(MAX_DISPLAY_DIM + 1),
+      }),
+    /Invalid DirtyRect dimensions/
   );
 });
 
