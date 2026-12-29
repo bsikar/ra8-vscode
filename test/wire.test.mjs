@@ -152,11 +152,19 @@ function encodeFaultPayload(code, version) {
 }
 
 function wsBinaryFrame(payload) {
-  assert.ok(payload.length < 126);
-  const out = Buffer.alloc(2 + payload.length);
+  assert.ok(payload.length < 65536);
+  if (payload.length < 126) {
+    const out = Buffer.alloc(2 + payload.length);
+    out[0] = 0x82; // FIN + binary opcode
+    out[1] = payload.length;
+    out.set(payload, 2);
+    return out;
+  }
+  const out = Buffer.alloc(4 + payload.length);
   out[0] = 0x82; // FIN + binary opcode
-  out[1] = payload.length;
-  out.set(payload, 2);
+  out[1] = 126;
+  out.writeUInt16BE(payload.length, 2);
+  out.set(payload, 4);
   return out;
 }
 
@@ -182,6 +190,7 @@ async function withMockWsServer(onUpgrade, fn) {
     await fn(`ws://127.0.0.1:${port}`);
   } finally {
     for (const s of sockets) s.destroy();
+    server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
 }
@@ -207,12 +216,15 @@ test("Ra8RpcClient rejects immediately when server responds with Kind.Fault duri
     },
     async (url) => {
       const client = new Ra8RpcClient();
+      const errors = [];
+      client.on("error", (err) => errors.push(err));
       const start = Date.now();
       await assert.rejects(
         () => client.connect(url, { timeoutMs: 4000 }),
         /RPC fault: version_mismatch \(code=4, peer v=2\)/
       );
       assert.ok(Date.now() - start < 1500, "Fault must reject immediately instead of waiting for handshake timeout");
+      assert.equal(errors.length, 0, "Handshake Fault must not emit duplicate error event");
       assert.equal(client.connected, false);
     }
   );
@@ -242,6 +254,225 @@ test("Ra8RpcClient fails pending calls and emits error on mid-session Kind.Fault
       assert.equal(errors.length, 1);
       assert.match(errors[0].message, /RPC fault: not_ready/);
       assert.equal(client.connected, false);
+    }
+  );
+});
+
+
+test("dirtyRectToRgba uses exact RGB565 bit-replication and validates pixel length", () => {
+  const makeRect = (width, height, pixels) => ({
+    core: Core.Cpu0,
+    x: 0,
+    y: 0,
+    width,
+    height,
+    virtualNs: 0n,
+    pixels: Uint8Array.from(pixels),
+  });
+
+  // RGB565 exact bit-replication:
+  // 0x8410 -> r5=16 (132), g6=32 (130), b5=16 (132)
+  // 0x0001 -> r5=0 (0), g6=0 (0), b5=1 (8)
+  // 0x0020 -> r5=0 (0), g6=1 (4), b5=0 (0)
+  // 0xFFFF -> (255, 255, 255)
+  const rgb565 = dirtyRectToRgba(
+    makeRect(2, 2, [0x10, 0x84, 0x01, 0x00, 0x20, 0x00, 0xff, 0xff])
+  );
+  assert.deepEqual(
+    Array.from(rgb565),
+    [132, 130, 132, 255, 0, 0, 8, 255, 0, 4, 0, 255, 255, 255, 255, 255]
+  );
+
+  // 1-byte grayscale (exact count)
+  const gray = dirtyRectToRgba(makeRect(2, 1, [0x00, 0x80]));
+  assert.deepEqual(Array.from(gray), [0, 0, 0, 255, 128, 128, 128, 255]);
+
+  // 3-byte RGB888
+  const rgb24 = dirtyRectToRgba(makeRect(1, 1, [10, 20, 30]));
+  assert.deepEqual(Array.from(rgb24), [10, 20, 30, 255]);
+
+  // 4-byte RGBA
+  const rgba32 = dirtyRectToRgba(makeRect(1, 1, [10, 20, 30, 40]));
+  assert.deepEqual(Array.from(rgba32), [10, 20, 30, 40]);
+
+  // Malformed / truncated pixel payload lengths must throw
+  assert.throws(() => dirtyRectToRgba(makeRect(2, 2, [1, 2, 3])), /Invalid DirtyRect pixel payload length/);
+  assert.throws(() => dirtyRectToRgba(makeRect(2, 2, [1, 2, 3, 4, 5])), /Invalid DirtyRect pixel payload length/);
+  assert.throws(() => dirtyRectToRgba(makeRect(2, 2, [1, 2, 3, 4, 5, 6, 7])), /Invalid DirtyRect pixel payload length/);
+});
+
+test("Ra8RpcClient aborts in-flight auth ticket fetch on disconnect without leaking a WebSocket", async () => {
+  let upgradeCount = 0;
+  let ticketStartedResolve;
+  const ticketStarted = new Promise((resolve) => {
+    ticketStartedResolve = resolve;
+  });
+  let ticketAbortedResolve;
+  const ticketAborted = new Promise((resolve) => {
+    ticketAbortedResolve = resolve;
+  });
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/auth/ws-ticket" && req.method === "POST") {
+      res.on("close", () => {
+        if (!res.writableEnded) ticketAbortedResolve();
+      });
+      ticketStartedResolve();
+      // Hold response open until client aborts.
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const sockets = new Set();
+  server.on("upgrade", (_req, socket) => {
+    upgradeCount++;
+    sockets.add(socket);
+    socket.destroy();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const client = new Ra8RpcClient();
+    const start = Date.now();
+    const pending = client.connect(`ws://127.0.0.1:${port}`, {
+      bearerToken: "secret-token",
+      timeoutMs: 4000,
+    });
+    await ticketStarted;
+    client.disconnect();
+    await assert.rejects(() => pending, /Client disconnected/);
+    await ticketAborted;
+    assert.ok(Date.now() - start < 1500, "disconnect() must abort in-flight fetch immediately");
+    assert.equal(upgradeCount, 0, "Aborted connect must not open a WebSocket");
+    assert.equal(client.connected, false);
+  } finally {
+    for (const s of sockets) s.destroy();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Ra8RpcClient reconnect during in-flight auth ticket fetch does not leak or overwrite socket", async () => {
+  let staleTicketStartedResolve;
+  const staleTicketStarted = new Promise((resolve) => {
+    staleTicketStartedResolve = resolve;
+  });
+  const upgradeUrls = [];
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/auth/ws-ticket" && req.method === "POST") {
+      if (req.headers.authorization === "Bearer stale") {
+        staleTicketStartedResolve();
+        // Never reply before reconnect aborts it.
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ticket: "fresh-ticket" }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  const sockets = new Set();
+  server.on("upgrade", (req, socket) => {
+    upgradeUrls.push(req.url);
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    const key = req.headers["sec-websocket-key"];
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    socket.once("data", () => {
+      socket.write(wsBinaryFrame(encodeFrame(Kind.Hello, encodeHello())));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const client = new Ra8RpcClient();
+    const first = client.connect(`ws://127.0.0.1:${port}`, {
+      bearerToken: "stale",
+      timeoutMs: 4000,
+    });
+    await staleTicketStarted;
+    const second = client.connect(`ws://127.0.0.1:${port}`, {
+      bearerToken: "fresh",
+      timeoutMs: 4000,
+    });
+    await assert.rejects(() => first, /Client disconnected/);
+    const hello = await second;
+    assert.equal(hello.magic, PROTOCOL_MAGIC);
+    assert.equal(client.connected, true);
+    assert.deepEqual(upgradeUrls, ["/?ticket=fresh-ticket"]);
+    client.disconnect();
+  } finally {
+    for (const s of sockets) s.destroy();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Ra8RpcClient cleans up timer and pending entry when ws.send throws synchronously", async () => {
+  await withMockWsServer(
+    (socket) => {
+      socket.once("data", () => {
+        socket.write(wsBinaryFrame(encodeFrame(Kind.Hello, encodeHello())));
+      });
+    },
+    async (url) => {
+      const client = new Ra8RpcClient();
+      await client.connect(url, { timeoutMs: 2000 });
+      client.ws.send = () => {
+        throw new Error("sync send failure");
+      };
+      await assert.rejects(
+        () => client.call(Method.Pause, new Uint8Array([Core.Cpu0]), 60000),
+        /sync send failure/
+      );
+      assert.equal(client.pending.size, 0, "Pending call entry must be removed on sync send throw");
+      client.disconnect();
+    }
+  );
+});
+
+test("Ra8RpcClient copies small trailing partial frame out of oversized backing ArrayBuffer", async () => {
+  const bigResponsePayload = new Uint8Array(1024);
+  const respEnvelope = new Uint8Array(9 + bigResponsePayload.length);
+  const dv = new DataView(respEnvelope.buffer);
+  dv.setUint32(0, 1, true);
+  dv.setUint8(4, 0);
+  dv.setUint32(5, bigResponsePayload.length, true);
+  respEnvelope.set(bigResponsePayload, 9);
+  const respFrame = encodeFrame(Kind.Response, respEnvelope);
+  const trailingPartial = Uint8Array.from([0x10, 0x00, 0x00]);
+  const combined = new Uint8Array(respFrame.length + trailingPartial.length);
+  combined.set(respFrame, 0);
+  combined.set(trailingPartial, respFrame.length);
+
+  await withMockWsServer(
+    (socket) => {
+      let step = 0;
+      socket.on("data", () => {
+        if (step++ === 0) {
+          socket.write(wsBinaryFrame(encodeFrame(Kind.Hello, encodeHello())));
+        } else {
+          socket.write(wsBinaryFrame(combined));
+        }
+      });
+    },
+    async (url) => {
+      const client = new Ra8RpcClient();
+      await client.connect(url, { timeoutMs: 2000 });
+      const res = await client.call(Method.Pause, new Uint8Array([Core.Cpu0]), 2000);
+      assert.equal(res.length, 1024);
+      assert.equal(client.rx.byteLength, 3);
+      assert.equal(client.rx.buffer.byteLength, 3, "Trailing partial frame must not retain oversized backing buffer");
+      client.disconnect();
     }
   );
 });

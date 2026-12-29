@@ -390,13 +390,16 @@ export function dirtyRectToRgba(rect: DirtyRect): Uint8Array {
   const out = new Uint8Array(count * 4);
   const src = rect.pixels;
   if (src.length === count * 2) {
-    // RGB565 LE
+    // RGB565 LE with exact integer bit-replication to RGB888
     for (let i = 0; i < count; i++) {
       const val = (src[i * 2] ?? 0) | ((src[i * 2 + 1] ?? 0) << 8);
+      const r5 = (val >> 11) & 0x1f;
+      const g6 = (val >> 5) & 0x3f;
+      const b5 = val & 0x1f;
       const o = i * 4;
-      out[o] = (((val >> 11) & 0x1f) * 255) / 31;
-      out[o + 1] = (((val >> 5) & 0x3f) * 255) / 63;
-      out[o + 2] = ((val & 0x1f) * 255) / 31;
+      out[o] = (r5 << 3) | (r5 >> 2);
+      out[o + 1] = (g6 << 2) | (g6 >> 4);
+      out[o + 2] = (b5 << 3) | (b5 >> 2);
       out[o + 3] = 255;
     }
   } else if (src.length === count * 4) {
@@ -408,7 +411,7 @@ export function dirtyRectToRgba(rect: DirtyRect): Uint8Array {
       out[i * 4 + 2] = src[i * 3 + 2] ?? 0;
       out[i * 4 + 3] = 255;
     }
-  } else {
+  } else if (src.length === count) {
     for (let i = 0; i < count; i++) {
       const g = src[i] ?? 0;
       out[i * 4] = g;
@@ -416,6 +419,10 @@ export function dirtyRectToRgba(rect: DirtyRect): Uint8Array {
       out[i * 4 + 2] = g;
       out[i * 4 + 3] = 255;
     }
+  } else {
+    throw new Error(
+      `Invalid DirtyRect pixel payload length: got ${src.length} bytes for ${rect.width}x${rect.height} (${count} pixels)`
+    );
   }
   return out;
 }

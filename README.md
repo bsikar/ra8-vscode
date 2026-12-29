@@ -2,7 +2,7 @@
 
 Lean VS Code companion extension for [`bsikar/ra8-emulator`](https://github.com/bsikar/ra8-emulator).
 
-VS Code already gives you the code editor, `zls` LSP, Vim, terminal, Git, search, and native debugger UI. This extension (~750 lines of TypeScript, zero runtime dependencies) adds only the MCU-specific pieces:
+VS Code already gives you the code editor, `zls` LSP, Vim, terminal, Git, search, and native debugger UI. This extension (compact TypeScript, zero runtime dependencies) adds only the MCU-specific pieces:
 
 - **DAP Debugger (`type: "ra8"`):** Launches or attaches `ra8_emulator dap` for Cortex-M85/M55/M33 debugging (breakpoints, registers, DWARF locals, dual-core threads, `stepBack`, `reverseContinue`).
 - **Live Board Panel (`RA8: Open Live Board Panel`):** Single-pass GLCDC/e-paper `<canvas>` with touch taps, hardware buttons, LEDs, run/pause/reset, and backend time-travel `seek`.
