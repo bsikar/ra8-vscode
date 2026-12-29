@@ -1,7 +1,7 @@
 {
   "name": "ra8-vscode",
   "displayName": "RA8 Emulator",
-  "description": "Lean VS Code companion for ra8_emulator: DAP debugger (with reverse stepping), live GLCDC/e-paper board panel, and target UART terminal.",
+  "description": "Lean VS Code companion for ra8_emulator: full-featured Cortex-M DAP debugger (statement stepping, disassembly, memory, data breakpoints, ITM/UART output, reverse debugging), live full-color RGB GLCDC/e-paper board panel, target UART terminal, and Web Workbench launcher.",
   "version": "0.1.0",
   "publisher": "bsikar",
   "license": "MIT",
@@ -16,19 +16,43 @@
     "Debuggers",
     "Other"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "restrictedConfigurations": [
+        "ra8.emulatorPath",
+        "ra8.serveUrl",
+        "ra8.webUrl"
+      ],
+      "description": "Launching local emulator binaries or using workspace-configured endpoints requires a trusted workspace."
+    }
+  },
   "activationEvents": [
     "onDebugResolve:ra8",
     "onCommand:ra8.openBoard",
-    "onCommand:ra8.openUart"
+    "onCommand:ra8.openUart",
+    "onCommand:ra8.openWebWorkbench"
   ],
   "main": "./dist/extension.js",
   "scripts": {
+    "vscode:prepublish": "npm run build",
     "build": "tsc -p tsconfig.json",
     "watch": "tsc -watch -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test test/wire.test.mjs"
+    "test": "npm run build && node --test \"test/*.test.mjs\""
   },
   "contributes": {
+    "breakpoints": [
+      {
+        "language": "zig"
+      },
+      {
+        "language": "c"
+      },
+      {
+        "language": "cpp"
+      }
+    ],
     "debuggers": [
       {
         "type": "ra8",
@@ -53,10 +77,31 @@
                 "default": "ra8d2",
                 "description": "Target silicon or board alias (ra8d2, ra8p1, ra8e1, ra4t1, hx6538, cortex-m85, cortex-m55, cortex-m33, or board aliases such as fpb-ra8e1, fpb-ra4t1, grove-vision-ai-v2)."
               },
+              "history": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+                "description": "Number of time-travel history frames to record (`--history N`). When > 0, post-launch DAP capabilities enable `stepBack`, `reverseContinue`, and `restart`."
+              },
+              "cpu1": {
+                "type": "string",
+                "description": "Optional path to CPU1 secondary-core firmware .elf image (`--cpu1 IMAGE`, e.g., Cortex-M33 on RA8D2/RA8P1 or CM55-S on HX6538)."
+              },
+              "boardProfile": {
+                "type": "string",
+                "description": "Optional path to a board profile file (`--board-profile PATH`)."
+              },
+              "cwd": {
+                "type": "string",
+                "default": "${workspaceFolder}",
+                "description": "Working directory for `ra8_emulator dap` (used to resolve relative paths)."
+              },
               "port": {
-                "type": "number",
-                "default": 4711,
-                "description": "Loopback TCP port for `ra8_emulator dap`."
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65535,
+                "default": 0,
+                "description": "Loopback TCP port for `ra8_emulator dap` (`0` selects an ephemeral OS-assigned port)."
               },
               "stopOnEntry": {
                 "type": "boolean",
@@ -65,14 +110,16 @@
               },
               "emulatorPath": {
                 "type": "string",
-                "description": "Override path to `ra8_emulator` binary."
+                "description": "Override path to `ra8_emulator` binary (requires trusted workspace)."
               }
             }
           },
           "attach": {
             "properties": {
               "port": {
-                "type": "number",
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
                 "default": 4711,
                 "description": "Loopback TCP port of a running `ra8_emulator dap` server."
               },
@@ -80,6 +127,11 @@
                 "type": "string",
                 "default": "127.0.0.1",
                 "description": "Host of the running DAP server."
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": true,
+                "description": "Keep target halted on attach before running."
               }
             }
           }
@@ -91,6 +143,15 @@
             "name": "RA8 Emulator: Launch ELF",
             "program": "${workspaceFolder}/zig-out/bin/app.elf",
             "part": "ra8d2",
+            "stopOnEntry": true
+          },
+          {
+            "type": "ra8",
+            "request": "launch",
+            "name": "RA8 Emulator: Launch ELF (Time-Travel)",
+            "program": "${workspaceFolder}/zig-out/bin/app.elf",
+            "part": "ra8d2",
+            "history": 64,
             "stopOnEntry": true
           }
         ]
@@ -106,26 +167,80 @@
         "title": "RA8: Open Target UART Console"
       },
       {
+        "command": "ra8.openWebWorkbench",
+        "title": "RA8: Open Web Workbench"
+      },
+      {
         "command": "ra8.stepBack",
         "title": "RA8: Step Back (Time-Travel)"
+      },
+      {
+        "command": "ra8.stepBackInstruction",
+        "title": "RA8: Step Back Instruction (Time-Travel)"
       },
       {
         "command": "ra8.reverseContinue",
         "title": "RA8: Reverse Continue (Time-Travel)"
       }
     ],
+    "menus": {
+      "debug/toolBar": [
+        {
+          "command": "ra8.stepBack",
+          "when": "debugType == 'ra8' && ra8.supportsStepBack && debugState == 'stopped'",
+          "group": "navigation@1"
+        },
+        {
+          "command": "ra8.reverseContinue",
+          "when": "debugType == 'ra8' && ra8.supportsStepBack && debugState == 'stopped'",
+          "group": "navigation@2"
+        }
+      ],
+      "debug/callstack/context": [
+        {
+          "command": "ra8.stepBack",
+          "when": "debugType == 'ra8' && ra8.supportsStepBack",
+          "group": "navigation@1"
+        },
+        {
+          "command": "ra8.stepBackInstruction",
+          "when": "debugType == 'ra8' && ra8.supportsStepBack",
+          "group": "navigation@2"
+        },
+        {
+          "command": "ra8.reverseContinue",
+          "when": "debugType == 'ra8' && ra8.supportsStepBack",
+          "group": "navigation@3"
+        }
+      ]
+    },
     "configuration": {
       "title": "RA8 Emulator",
       "properties": {
         "ra8.emulatorPath": {
           "type": "string",
+          "scope": "machine",
           "default": "ra8_emulator",
           "description": "Path to the `ra8_emulator` executable."
         },
         "ra8.serveUrl": {
           "type": "string",
           "default": "ws://127.0.0.1:4567",
-          "description": "WebSocket URL of `ra8_emulator serve --listen tcp:127.0.0.1:4567`."
+          "description": "WebSocket URL (`ws://` or `wss://`) of `ra8_emulator serve --listen tcp:127.0.0.1:4567`."
+        },
+        "ra8.webUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:4567",
+          "description": "HTTP/HTTPS URL of the `ra8_emulator` Web Workbench."
+        },
+        "ra8.webOpenMode": {
+          "type": "string",
+          "enum": [
+            "external",
+            "webview"
+          ],
+          "default": "external",
+          "description": "Open the RA8 Web Workbench in an external browser (recommended) or an embedded sandboxed webview."
         }
       }
     }
