@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { Ra8RpcClient } from "./rpc-client";
+import { sharedRpcPool } from "./rpc-client";
 import { Core, Topic, type UartEvent } from "./wire";
 
 /**
@@ -8,7 +8,7 @@ import { Core, Topic, type UartEvent } from "./wire";
  */
 export function openUartTerminal(wsUrl: string, bearerToken?: string): vscode.Terminal {
   const writeEmitter = new vscode.EventEmitter<string>();
-  const rpc = new Ra8RpcClient();
+  const rpc = sharedRpcPool.acquire(wsUrl);
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let closed = false;
@@ -16,34 +16,43 @@ export function openUartTerminal(wsUrl: string, bearerToken?: string): vscode.Te
   const write = (text: string) => {
     if (!closed) writeEmitter.fire(text);
   };
+  const subscribeUart = () => {
+    if (closed || !rpc.connected) return;
+    void rpc
+      .subscribe(Core.Cpu0, Topic.Uart)
+      .then(() => {
+        if (!closed) write("[ra8-uart] attached (CPU0 UART)\r\n");
+      })
+      .catch((err: unknown) => {
+        if (err === lastRpcError) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        write(`[ra8-uart] error: ${msg}\r\n`);
+      });
+  };
+  const onUart = (ev: UartEvent) => {
+    const text = decoder.decode(ev.bytes, { stream: true }).replace(/\r?\n/g, "\r\n");
+    if (text) write(text);
+  };
+  const onError = (err: Error) => {
+    lastRpcError = err;
+    write(`\r\n[ra8-uart] error: ${err.message}\r\n`);
+  };
+  const onClose = () => write("\r\n[ra8-uart] disconnected\r\n");
+  const onConnected = () => subscribeUart();
 
   const pty: vscode.Pseudoterminal = {
     onDidWrite: writeEmitter.event,
     open: () => {
       write(`[ra8-uart] connecting to ${wsUrl}...\r\n`);
-      rpc.on("uart", (ev: UartEvent) => {
-        const text = decoder.decode(ev.bytes, { stream: true }).replace(/\r?\n/g, "\r\n");
-        if (text) write(text);
-      });
-      rpc.on("error", (err: Error) => {
-        lastRpcError = err;
-        write(`\r\n[ra8-uart] error: ${err.message}\r\n`);
-      });
-      rpc.on("close", () => write("\r\n[ra8-uart] disconnected\r\n"));
-      void rpc
-        .connect(wsUrl, { bearerToken })
-        .then(() => {
-          if (closed) {
-            rpc.disconnect();
-            return;
-          }
-          return rpc.subscribe(Core.Cpu0, Topic.Uart).then(() => {
-            if (closed) {
-              rpc.disconnect();
-              return;
-            }
-            write("[ra8-uart] attached (CPU0 UART)\r\n");
-          });
+      rpc.on("uart", onUart);
+      rpc.on("error", onError);
+      rpc.on("close", onClose);
+      rpc.on("connected", onConnected);
+      void sharedRpcPool
+        .ensureConnected(wsUrl, { bearerToken })
+        .then((hello) => {
+          if (closed) return;
+          if (hello === null && rpc.connected) subscribeUart();
         })
         .catch((err: unknown) => {
           if (err === lastRpcError) return;
@@ -60,7 +69,11 @@ export function openUartTerminal(wsUrl: string, bearerToken?: string): vscode.Te
     },
     close: () => {
       closed = true;
-      rpc.disconnect();
+      rpc.off("uart", onUart);
+      rpc.off("error", onError);
+      rpc.off("close", onClose);
+      rpc.off("connected", onConnected);
+      sharedRpcPool.release(wsUrl);
       writeEmitter.dispose();
     },
   };
