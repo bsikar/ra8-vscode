@@ -1,20 +1,25 @@
 import { EventEmitter } from "node:events";
 import {
+  AppCode,
   type BoardParts,
   Core,
   Direction,
   type DirtyRect,
+  DisplayFormat,
+  type DisplaySnapshot,
   type Hello,
   Kind,
   Method,
   PROTOCOL_MAGIC,
   PROTOCOL_VERSION,
+  RpcCode,
   RunMode,
   type SessionEvent,
   Topic,
   type UartEvent,
   decodeBoardParts,
   decodeDirtyRect,
+  decodeDisplaySnapshot,
   decodeEvent,
   decodeFault,
   decodeHello,
@@ -24,6 +29,7 @@ import {
   decodeUart,
   encodeConsoleInput,
   encodeCoreOnly,
+  encodeDisplaySnapshot,
   encodeFrame,
   encodeHello,
   encodeInput,
@@ -41,6 +47,16 @@ interface PendingCall {
   resolve: (payload: Uint8Array) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+}
+
+export class RpcError extends Error {
+  public readonly code: number;
+
+  public constructor(code: number) {
+    super(`RPC error code ${code}`);
+    this.name = "RpcError";
+    this.code = code;
+  }
 }
 
 /**
@@ -252,6 +268,32 @@ export class Ra8RpcClient extends EventEmitter {
     return decodeBoardParts(await this.call(Method.BoardParts, encodeCoreOnly(Core.Cpu0)));
   }
 
+  public async getDisplaySnapshot(
+    format: DisplayFormat = DisplayFormat.Png,
+    timeoutMs = 5000
+  ): Promise<DisplaySnapshot> {
+    const raw = await this.call(Method.DisplaySnapshot, encodeDisplaySnapshot(format), timeoutMs);
+    return decodeDisplaySnapshot(raw);
+  }
+
+  public async getColorDisplaySnapshot(
+    preferredFormat: DisplayFormat = DisplayFormat.Png,
+    timeoutMs = 5000
+  ): Promise<DisplaySnapshot> {
+    try {
+      return await this.getDisplaySnapshot(preferredFormat, timeoutMs);
+    } catch (err) {
+      if (
+        preferredFormat === DisplayFormat.Rgba8888 &&
+        err instanceof RpcError &&
+        err.code === AppCode.TooLong
+      ) {
+        return this.getDisplaySnapshot(DisplayFormat.Png, timeoutMs);
+      }
+      throw err;
+    }
+  }
+
   public async now(core = Core.Cpu0): Promise<bigint> {
     return decodeNow(await this.call(Method.Now, encodeCoreOnly(core)));
   }
@@ -261,7 +303,7 @@ export class Ra8RpcClient extends EventEmitter {
       try {
         return await this.call(Method.Play, encodePlay(Direction.Fwd, 0n));
       } catch (err) {
-        if (!(err instanceof Error) || err.message !== "RPC error code 1") throw err;
+        if (!(err instanceof RpcError) || err.code !== RpcCode.UnknownMethod) throw err;
       }
     }
     return this.call(Method.Run, encodeRun(Core.Cpu0, RunMode.Cont, budget));
@@ -318,7 +360,7 @@ export class Ra8RpcClient extends EventEmitter {
         this.pending.delete(r.id);
         clearTimeout(wait.timer);
         if (r.ok) wait.resolve(r.payload);
-        else wait.reject(new Error(`RPC error code ${r.code ?? 0}`));
+        else wait.reject(new RpcError(r.code ?? 0));
       } else if (f.kind === Kind.Event) {
         const ev = decodeEvent(f.payload);
         if (ev.topic === Topic.LcdDirty) this.emit("lcd", decodeDirtyRect(ev.payload) as DirtyRect);

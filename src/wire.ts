@@ -1,12 +1,14 @@
 /**
  * Minimal binary `fw_rpc` wire codecs for `ra8_emulator serve`
- * (matching `src/interfaces/rpc/session/rpc.zig`).
+ * (matching `src/interfaces/rpc/session/rpc.zig` and `ext_wire.zig`).
  */
 
 export const HEADER_BYTES = 6;
 export const PROTOCOL_MAGIC = 0x52384152; // "RA8R" LE
 export const PROTOCOL_VERSION = 1;
 export const MAX_PAYLOAD = 16 * 1024 * 1024;
+/** Conservative threshold under `ra8-emulator` `ext_wire.max_blob` (~1 MiB) for raw RGBA8888 snapshots. */
+export const MAX_RAW_RGBA_SNAPSHOT_BYTES = 900_000;
 
 export enum Kind {
   Hello = 1,
@@ -23,6 +25,19 @@ export enum RpcCode {
   VersionMismatch = 4,
   BadMagic = 5,
   NotReady = 6,
+}
+
+export enum AppCode {
+  Refused = 0x0100,
+  NoCore = 0x0101,
+  TooLong = 0x0102,
+  History = 0x0103,
+  NoSession = 0x0104,
+  ReadOnly = 0x0105,
+  Forbidden = 0x0106,
+  LeaseRequired = 0x0107,
+  QuotaExceeded = 0x0108,
+  EpochMismatch = 0x0109,
 }
 
 export enum Core {
@@ -73,6 +88,12 @@ export enum Method {
   ConsoleInput = 0x0136,
   Play = 0x0138,
   ResetImage = 0x013f,
+  DisplaySnapshot = 0x01d2,
+}
+
+export enum DisplayFormat {
+  Png = 0,
+  Rgba8888 = 1,
 }
 
 export interface Hello {
@@ -106,6 +127,15 @@ export interface DirtyRect {
   height: number;
   virtualNs: bigint;
   pixels: Uint8Array;
+}
+
+export interface DisplaySnapshot {
+  format: DisplayFormat;
+  width: number;
+  height: number;
+  frameSeq: bigint;
+  virtualNs: bigint;
+  bytes: Uint8Array;
 }
 
 export interface UartEvent {
@@ -328,6 +358,42 @@ export function encodeConsoleInput(core: Core, bytes: Uint8Array): Uint8Array {
   return buf;
 }
 
+export function encodeDisplaySnapshot(format: DisplayFormat = DisplayFormat.Png): Uint8Array {
+  return new Uint8Array([format]);
+}
+
+export function decodeDisplaySnapshot(data: Uint8Array): DisplaySnapshot {
+  if (data.length < 29) throw new Error("Truncated DisplaySnapshot");
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const format = view.getUint8(0);
+  if (format !== DisplayFormat.Png && format !== DisplayFormat.Rgba8888) {
+    throw new Error(`Unknown DisplaySnapshot format: ${format}`);
+  }
+  const width = view.getUint32(1, true);
+  const height = view.getUint32(5, true);
+  const frameSeq = view.getBigUint64(9, true);
+  const virtualNs = view.getBigUint64(17, true);
+  const byteLen = view.getUint32(25, true);
+  if (data.length < 29 + byteLen) throw new Error("Truncated DisplaySnapshot bytes");
+  const bytes = data.subarray(29, 29 + byteLen);
+  if (format === DisplayFormat.Rgba8888) {
+    const expected = width * height * 4;
+    if (bytes.length !== expected) {
+      throw new Error(
+        `Invalid RGBA8888 DisplaySnapshot byte length: got ${bytes.length}, expected ${expected} for ${width}x${height}`
+      );
+    }
+  }
+  return { format, width, height, frameSeq, virtualNs, bytes };
+}
+
+export function chooseSnapshotFormat(width: number, height: number, forcePng = false): DisplayFormat {
+  if (forcePng || width <= 0 || height <= 0) return DisplayFormat.Png;
+  return width * height * 4 <= MAX_RAW_RGBA_SNAPSHOT_BYTES
+    ? DisplayFormat.Rgba8888
+    : DisplayFormat.Png;
+}
+
 export function decodeDirtyRect(data: Uint8Array): DirtyRect {
   if (data.length < 21) throw new Error("Truncated DirtyRect");
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -342,6 +408,11 @@ export function decodeDirtyRect(data: Uint8Array): DirtyRect {
     virtualNs: view.getBigUint64(9, true),
     pixels: data.subarray(21, 21 + pixelLen),
   };
+}
+
+export function isGrayscaleDirtyRect(rect: DirtyRect): boolean {
+  const count = rect.width * rect.height;
+  return count > 0 && rect.pixels.length === count;
 }
 
 export function decodeUart(data: Uint8Array): UartEvent {

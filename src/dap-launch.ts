@@ -2,6 +2,79 @@ import type { ChildProcess } from "node:child_process";
 
 const DAP_LISTENING_RE = /listening on tcp:(?:\[[^\]]+\]|[^\s:]+):(\d+)/i;
 
+export type SteppingGranularity = "statement" | "line" | "instruction";
+
+export interface DapLaunchConfig {
+  part?: unknown;
+  port?: unknown;
+  history?: unknown;
+  cpu1?: unknown;
+  boardProfile?: unknown;
+}
+
+function parsePort(raw: unknown): number {
+  const port = raw === undefined || raw === null ? 4711 : Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid DAP port: ${String(raw)} (expected integer 1..65535)`);
+  }
+  return port;
+}
+
+function parseHistory(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > 0xffff_ffff) {
+    throw new Error(`Invalid DAP history frame count: ${String(raw)} (expected non-negative uint32 integer)`);
+  }
+  return raw;
+}
+
+function parseOptionalString(raw: unknown, label: string): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid DAP ${label}: expected string`);
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Build CLI arguments for:
+ * `ra8_emulator dap [--part NAME] [--history N] [--cpu1 IMAGE] [--board-profile PATH] PORT`
+ */
+export function buildDapArgs(cfg: DapLaunchConfig): string[] {
+  const args: string[] = ["dap"];
+  const part = parseOptionalString(cfg.part, "part");
+  if (part) args.push("--part", part);
+  const history = parseHistory(cfg.history);
+  if (history !== null && history > 0) args.push("--history", String(history));
+  const cpu1 = parseOptionalString(cfg.cpu1, "cpu1");
+  if (cpu1) args.push("--cpu1", cpu1);
+  const boardProfile = parseOptionalString(cfg.boardProfile, "boardProfile");
+  if (boardProfile) args.push("--board-profile", boardProfile);
+  args.push(String(parsePort(cfg.port)));
+  return args;
+}
+
+export function normalizeGranularity(raw: unknown): SteppingGranularity | undefined {
+  if (raw === "statement" || raw === "line" || raw === "instruction") {
+    return raw;
+  }
+  return undefined;
+}
+
+/**
+ * Build DAP `stepBack` request arguments.
+ * Omits `granularity` by default so `ra8_emulator dap` uses statement-level stepping.
+ * Safely ignores non-granularity arguments (such as VS Code context menu objects).
+ */
+export function buildStepBackArgs(
+  threadId: number,
+  granularity?: unknown
+): { threadId: number; granularity?: SteppingGranularity } {
+  const normalized = normalizeGranularity(granularity);
+  return normalized ? { threadId, granularity: normalized } : { threadId };
+}
+
 export function parseDapListeningPort(line: string): number | null {
   const match = DAP_LISTENING_RE.exec(line);
   if (!match) return null;

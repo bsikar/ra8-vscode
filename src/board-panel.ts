@@ -1,20 +1,29 @@
 import crypto from "node:crypto";
 import * as vscode from "vscode";
-import { type Ra8RpcClient, sharedRpcPool } from "./rpc-client";
+import { type Ra8RpcClient, RpcError, sharedRpcPool } from "./rpc-client";
 import {
+  AppCode,
   Core,
   type DirtyRect,
+  DisplayFormat,
   EventKind,
   InputKind,
+  RpcCode,
   type SessionEvent,
   Topic,
+  chooseSnapshotFormat,
   decodeLedEvent,
   dirtyRectToRgba,
+  isGrayscaleDirtyRect,
 } from "./wire";
+
+const SNAPSHOT_MIN_INTERVAL_MS = 33; // ~30 Hz cap for color snapshot refreshes
+const MAX_PENDING_GRAY_RECTS = 16;
 
 /**
  * Single-pass live GLCDC/e-paper board panel for VS Code.
- * Zero frameworks, zero client-side RGBA frame scrubber bloat, clean dispose.
+ * Renders full-color RGB frames via `0x01D2` (`display_snapshot` PNG / RGBA8888),
+ * falling back cleanly to `DirtyRect` events on older servers without `0x01D2`.
  */
 function originOf(url: string): string | null {
   try {
@@ -43,17 +52,31 @@ export class BoardPanel {
   private readonly bearerToken?: string;
   private disposed = false;
   private lastRpcError: Error | null = null;
+  private displaySnapshotSupported: boolean | null = null;
+  private forcePngSnapshot = false;
+  private snapshotInFlight = false;
+  private snapshotDirty = false;
+  private snapshotSeq = 0;
+  private connectGen = 0;
+  private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastSnapshotMs = 0;
+  private panelWidth = 0;
+  private panelHeight = 0;
+  private pendingGrayRects: DirtyRect[] = [];
+
   private readonly onLcd = (rect: DirtyRect) => {
     if (this.disposed || rect.width === 0 || rect.height === 0) return;
-    const rgba = dirtyRectToRgba(rect);
-    void this.panel.webview.postMessage({
-      type: "lcd",
-      x: rect.x,
-      y: rect.y,
-      width: rect.width,
-      height: rect.height,
-      rgba: new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength),
-    });
+    if (!isGrayscaleDirtyRect(rect) || this.displaySnapshotSupported === false) {
+      this.postDirtyRect(rect);
+      return;
+    }
+    if (this.displaySnapshotSupported === null) {
+      if (this.pendingGrayRects.length >= MAX_PENDING_GRAY_RECTS) {
+        this.pendingGrayRects.shift();
+      }
+      this.pendingGrayRects.push(rect);
+    }
+    this.scheduleColorSnapshot(false);
   };
   private readonly onSession = (ev: SessionEvent) => {
     if (this.disposed || ev.kind !== EventKind.LedChanged) return;
@@ -65,6 +88,7 @@ export class BoardPanel {
     if (!this.disposed) void this.panel.webview.postMessage({ type: "status", text: `Error: ${err.message}` });
   };
   private readonly onRpcClose = () => {
+    this.clearSnapshotTimer();
     if (!this.disposed) void this.panel.webview.postMessage({ type: "status", text: "Disconnected" });
   };
 
@@ -112,8 +136,129 @@ export class BoardPanel {
     client.off("close", this.onRpcClose);
   }
 
+  private clearSnapshotTimer(): void {
+    if (this.snapshotTimer) {
+      clearTimeout(this.snapshotTimer);
+      this.snapshotTimer = null;
+    }
+  }
+
+  private postDirtyRect(rect: DirtyRect): void {
+    const rgba = dirtyRectToRgba(rect);
+    void this.panel.webview.postMessage({
+      type: "lcd",
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      rgba: new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength),
+    });
+  }
+
+  private scheduleColorSnapshot(immediate: boolean): void {
+    if (this.disposed || !this.rpc.connected || this.displaySnapshotSupported === false) return;
+    if (this.snapshotInFlight) {
+      this.snapshotDirty = true;
+      return;
+    }
+    const elapsed = Date.now() - this.lastSnapshotMs;
+    const delay = immediate || elapsed >= SNAPSHOT_MIN_INTERVAL_MS ? 0 : SNAPSHOT_MIN_INTERVAL_MS - elapsed;
+    if (delay === 0) {
+      this.clearSnapshotTimer();
+      void this.fetchColorSnapshot();
+    } else if (!this.snapshotTimer) {
+      this.snapshotTimer = setTimeout(() => {
+        this.snapshotTimer = null;
+        void this.fetchColorSnapshot();
+      }, delay);
+    }
+  }
+
+  private async fetchColorSnapshot(): Promise<void> {
+    if (
+      this.disposed ||
+      !this.rpc.connected ||
+      this.displaySnapshotSupported === false ||
+      this.snapshotInFlight
+    ) {
+      return;
+    }
+    this.snapshotInFlight = true;
+    this.snapshotDirty = false;
+    const gen = this.connectGen;
+    const preferred = chooseSnapshotFormat(this.panelWidth, this.panelHeight, this.forcePngSnapshot);
+    try {
+      const snap = await this.rpc.getColorDisplaySnapshot(preferred);
+      if (gen !== this.connectGen || this.disposed) return;
+      if (snap.format === DisplayFormat.Png && preferred === DisplayFormat.Rgba8888) {
+        this.forcePngSnapshot = true;
+      }
+      this.displaySnapshotSupported = true;
+      this.pendingGrayRects.length = 0;
+      this.lastSnapshotMs = Date.now();
+      if (snap.width === 0 || snap.height === 0) return;
+      this.panelWidth = snap.width;
+      this.panelHeight = snap.height;
+      const seq = ++this.snapshotSeq;
+      if (snap.format === DisplayFormat.Rgba8888) {
+        await this.panel.webview.postMessage({
+          type: "snapshot",
+          format: "rgba8888",
+          seq,
+          width: snap.width,
+          height: snap.height,
+          rgba: new Uint8ClampedArray(snap.bytes),
+        });
+      } else {
+        await this.panel.webview.postMessage({
+          type: "snapshot",
+          format: "png",
+          seq,
+          width: snap.width,
+          height: snap.height,
+          png: snap.bytes.slice(),
+        });
+      }
+    } catch (err) {
+      if (gen !== this.connectGen || this.disposed) return;
+      if (err instanceof RpcError) {
+        if (err.code === RpcCode.UnknownMethod) {
+          this.displaySnapshotSupported = false;
+          const queued = this.pendingGrayRects.splice(0, this.pendingGrayRects.length);
+          for (const rect of queued) {
+            if (!this.disposed) this.postDirtyRect(rect);
+          }
+        } else if (err.code === AppCode.TooLong) {
+          this.forcePngSnapshot = true;
+        }
+        // AppCode.Refused / AppCode.NoSession simply mean no display frame is ready yet.
+      }
+    } finally {
+      if (gen === this.connectGen) {
+        this.snapshotInFlight = false;
+        if (
+          this.snapshotDirty &&
+          !this.disposed &&
+          this.rpc.connected &&
+          this.displaySnapshotSupported !== false
+        ) {
+          this.scheduleColorSnapshot(false);
+        }
+      }
+    }
+  }
+
   private async connect(wsUrl: string, bearerToken?: string, force = false): Promise<void> {
     this.lastRpcError = null;
+    this.connectGen++;
+    this.clearSnapshotTimer();
+    this.displaySnapshotSupported = null;
+    this.forcePngSnapshot = false;
+    this.snapshotInFlight = false;
+    this.snapshotDirty = false;
+    this.panelWidth = 0;
+    this.panelHeight = 0;
+    this.pendingGrayRects.length = 0;
     try {
       if (this.disposed) return;
       if (wsUrl !== this.rpcUrl) {
@@ -134,10 +279,13 @@ export class BoardPanel {
       const parts = await this.rpc.getBoardParts().catch(() => null);
       if (this.disposed || !this.rpc.connected) return;
       if (parts) {
+        this.panelWidth = parts.panelWidth;
+        this.panelHeight = parts.panelHeight;
         await this.panel.webview.postMessage({ type: "parts", parts });
       }
       if (this.disposed || !this.rpc.connected) return;
       await this.panel.webview.postMessage({ type: "status", text: `Connected (${wsUrl})` });
+      this.scheduleColorSnapshot(true);
     } catch (err) {
       if (this.disposed || err === this.lastRpcError) return;
       const detail = err instanceof Error ? err.message : String(err);
@@ -163,13 +311,19 @@ export class BoardPanel {
           break;
         case "pause":
           await this.rpc.pause();
+          this.scheduleColorSnapshot(true);
           break;
         case "reset":
           await this.rpc.reset();
+          this.scheduleColorSnapshot(true);
+          break;
+        case "refresh":
+          this.scheduleColorSnapshot(true);
           break;
         case "seek":
           if (typeof msg["target"] === "string" && msg["target"].trim()) {
             await this.rpc.seek(msg["target"].trim());
+            this.scheduleColorSnapshot(true);
           }
           break;
         case "tap": {
@@ -207,6 +361,9 @@ export class BoardPanel {
 
   private dispose(): void {
     this.disposed = true;
+    this.connectGen++;
+    this.clearSnapshotTimer();
+    this.pendingGrayRects.length = 0;
     this.detachRpcListeners(this.rpc);
     sharedRpcPool.release(this.rpcUrl);
     if (BoardPanel.current === this) BoardPanel.current = null;
@@ -221,7 +378,7 @@ export class BoardPanel {
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src blob: data:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
 <style>
   body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); margin: 12px; }
   .bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
@@ -241,6 +398,7 @@ export class BoardPanel {
     <button id="runBtn">Run</button>
     <button id="pauseBtn">Pause</button>
     <button id="resetBtn">Reset</button>
+    <button id="refreshBtn">Snapshot</button>
     <input id="seekInput" placeholder="seek (e.g. 0ns, prev)" size="16" />
     <button id="seekBtn">Seek</button>
   </div>
@@ -256,6 +414,7 @@ export class BoardPanel {
     const ledsEl = document.getElementById('leds');
     const btnsEl = document.getElementById('buttons');
     const ledNodes = [];
+    let lastSnapshotSeq = 0;
 
     function resizeCanvasPreserving(nextW, nextH) {
       if (nextW === canvas.width && nextH === canvas.height) return;
@@ -272,10 +431,58 @@ export class BoardPanel {
       if (snapshot && ctx) ctx.drawImage(snapshot, 0, 0);
     }
 
+    function toUint8Array(raw) {
+      if (raw instanceof Uint8Array) return raw;
+      if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      return new Uint8Array(raw);
+    }
+
+    function toUint8ClampedArray(raw) {
+      if (raw instanceof Uint8ClampedArray) return raw;
+      if (ArrayBuffer.isView(raw)) return new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength);
+      return new Uint8ClampedArray(raw);
+    }
+
+    async function renderPngSnapshot(m) {
+      const blob = new Blob([toUint8Array(m.png)], { type: 'image/png' });
+      if (typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          if (m.seq < lastSnapshotSeq) return;
+          lastSnapshotSeq = m.seq;
+          const nextW = m.width || bitmap.width;
+          const nextH = m.height || bitmap.height;
+          if (nextW > 0 && nextH > 0) resizeCanvasPreserving(nextW, nextH);
+          if (ctx) ctx.drawImage(bitmap, 0, 0);
+        } finally {
+          bitmap.close();
+        }
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = reject;
+          img.src = url;
+        });
+        if (m.seq < lastSnapshotSeq) return;
+        lastSnapshotSeq = m.seq;
+        const nextW = m.width || img.naturalWidth;
+        const nextH = m.height || img.naturalHeight;
+        if (nextW > 0 && nextH > 0) resizeCanvasPreserving(nextW, nextH);
+        if (ctx) ctx.drawImage(img, 0, 0);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
     document.getElementById('connectBtn').onclick = () => vscode.postMessage({ type: 'connect', url: document.getElementById('url').value });
     document.getElementById('runBtn').onclick = () => vscode.postMessage({ type: 'run' });
     document.getElementById('pauseBtn').onclick = () => vscode.postMessage({ type: 'pause' });
     document.getElementById('resetBtn').onclick = () => vscode.postMessage({ type: 'reset' });
+    document.getElementById('refreshBtn').onclick = () => vscode.postMessage({ type: 'refresh' });
     document.getElementById('seekBtn').onclick = () => vscode.postMessage({ type: 'seek', target: document.getElementById('seekInput').value });
 
     canvas.addEventListener('click', (ev) => {
@@ -312,6 +519,17 @@ export class BoardPanel {
           b.onclick = () => vscode.postMessage({ type: 'button', index: idx });
           btnsEl.appendChild(b);
         });
+      } else if (m.type === 'snapshot') {
+        if (m.format === 'png') {
+          void renderPngSnapshot(m).catch(() => undefined);
+        } else if (m.format === 'rgba8888') {
+          if (m.width <= 0 || m.height <= 0 || m.seq < lastSnapshotSeq) return;
+          lastSnapshotSeq = m.seq;
+          resizeCanvasPreserving(m.width, m.height);
+          const pixels = toUint8ClampedArray(m.rgba);
+          const img = new ImageData(pixels, m.width, m.height);
+          if (ctx) ctx.putImageData(img, 0, 0);
+        }
       } else if (m.type === 'lcd') {
         if (m.width <= 0 || m.height <= 0) return;
         const nextW = Math.max(canvas.width, m.x + m.width);
@@ -319,11 +537,7 @@ export class BoardPanel {
         if (nextW !== canvas.width || nextH !== canvas.height) {
           resizeCanvasPreserving(nextW, nextH);
         }
-        const pixels = m.rgba instanceof Uint8ClampedArray
-          ? m.rgba
-          : ArrayBuffer.isView(m.rgba)
-            ? new Uint8ClampedArray(m.rgba.buffer, m.rgba.byteOffset, m.rgba.byteLength)
-            : new Uint8ClampedArray(m.rgba);
+        const pixels = toUint8ClampedArray(m.rgba);
         const img = new ImageData(pixels, m.width, m.height);
         if (ctx) ctx.putImageData(img, m.x, m.y);
       } else if (m.type === 'led') {
