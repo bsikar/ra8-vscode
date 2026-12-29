@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import * as vscode from "vscode";
-import { Ra8RpcClient } from "./rpc-client";
+import { type Ra8RpcClient, sharedRpcPool } from "./rpc-client";
 import {
   Core,
   type DirtyRect,
@@ -37,11 +37,36 @@ function parseButtonIndex(raw: unknown): number | null {
 export class BoardPanel {
   private static current: BoardPanel | null = null;
   private readonly panel: vscode.WebviewPanel;
-  private readonly rpc = new Ra8RpcClient();
+  private rpc: Ra8RpcClient;
+  private rpcUrl: string;
   private readonly initialOrigin: string | null;
   private readonly bearerToken?: string;
   private disposed = false;
   private lastRpcError: Error | null = null;
+  private readonly onLcd = (rect: DirtyRect) => {
+    if (this.disposed || rect.width === 0 || rect.height === 0) return;
+    const rgba = dirtyRectToRgba(rect);
+    void this.panel.webview.postMessage({
+      type: "lcd",
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      rgba: new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength),
+    });
+  };
+  private readonly onSession = (ev: SessionEvent) => {
+    if (this.disposed || ev.kind !== EventKind.LedChanged) return;
+    const led = decodeLedEvent(ev.address);
+    void this.panel.webview.postMessage({ type: "led", ...led });
+  };
+  private readonly onRpcError = (err: Error) => {
+    this.lastRpcError = err;
+    if (!this.disposed) void this.panel.webview.postMessage({ type: "status", text: `Error: ${err.message}` });
+  };
+  private readonly onRpcClose = () => {
+    if (!this.disposed) void this.panel.webview.postMessage({ type: "status", text: "Disconnected" });
+  };
 
   public static open(wsUrl: string, bearerToken?: string): void {
     if (BoardPanel.current) {
@@ -54,6 +79,8 @@ export class BoardPanel {
   private constructor(wsUrl: string, bearerToken?: string) {
     this.initialOrigin = originOf(wsUrl);
     this.bearerToken = bearerToken;
+    this.rpcUrl = wsUrl;
+    this.rpc = sharedRpcPool.acquire(wsUrl);
     this.panel = vscode.window.createWebviewPanel(
       "ra8Board",
       "RA8 Live Board",
@@ -67,55 +94,43 @@ export class BoardPanel {
     });
     this.panel.onDidDispose(() => this.dispose());
 
-    this.rpc.on("lcd", (rect: DirtyRect) => {
-      if (this.disposed || rect.width === 0 || rect.height === 0) return;
-      const rgba = dirtyRectToRgba(rect);
-      void this.panel.webview.postMessage({
-        type: "lcd",
-        x: rect.x,
-        y: rect.y,
-        width: rect.width,
-        height: rect.height,
-        rgba: new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength),
-      });
-    });
-    this.rpc.on("session", (ev: SessionEvent) => {
-      if (this.disposed || ev.kind !== EventKind.LedChanged) return;
-      const led = decodeLedEvent(ev.address);
-      void this.panel.webview.postMessage({ type: "led", ...led });
-    });
-    this.rpc.on("error", (err: Error) => {
-      this.lastRpcError = err;
-      if (!this.disposed) void this.panel.webview.postMessage({ type: "status", text: `Error: ${err.message}` });
-    });
-    this.rpc.on("close", () => {
-      if (!this.disposed) void this.panel.webview.postMessage({ type: "status", text: "Disconnected" });
-    });
-
-    void this.connect(wsUrl, bearerToken);
+    this.attachRpcListeners(this.rpc);
+    void this.connect(wsUrl, bearerToken, false);
   }
 
-  private async connect(wsUrl: string, bearerToken?: string): Promise<void> {
+  private attachRpcListeners(client: Ra8RpcClient): void {
+    client.on("lcd", this.onLcd);
+    client.on("session", this.onSession);
+    client.on("error", this.onRpcError);
+    client.on("close", this.onRpcClose);
+  }
+
+  private detachRpcListeners(client: Ra8RpcClient): void {
+    client.off("lcd", this.onLcd);
+    client.off("session", this.onSession);
+    client.off("error", this.onRpcError);
+    client.off("close", this.onRpcClose);
+  }
+
+  private async connect(wsUrl: string, bearerToken?: string, force = false): Promise<void> {
     this.lastRpcError = null;
     try {
       if (this.disposed) return;
+      if (wsUrl !== this.rpcUrl) {
+        this.detachRpcListeners(this.rpc);
+        sharedRpcPool.release(this.rpcUrl);
+        this.rpcUrl = wsUrl;
+        this.rpc = sharedRpcPool.acquire(wsUrl);
+        this.attachRpcListeners(this.rpc);
+      }
       await this.panel.webview.postMessage({ type: "status", text: `Connecting to ${wsUrl}...` });
       if (this.disposed) return;
-      await this.rpc.connect(wsUrl, { bearerToken });
-      if (this.disposed) {
-        this.rpc.disconnect();
-        return;
-      }
+      await sharedRpcPool.ensureConnected(wsUrl, { bearerToken, force });
+      if (this.disposed) return;
       await this.rpc.subscribe(Core.Cpu0, Topic.LcdDirty, 60);
-      if (this.disposed) {
-        this.rpc.disconnect();
-        return;
-      }
+      if (this.disposed) return;
       await this.rpc.subscribe(Core.Cpu0, Topic.Session);
-      if (this.disposed) {
-        this.rpc.disconnect();
-        return;
-      }
+      if (this.disposed) return;
       const parts = await this.rpc.getBoardParts().catch(() => null);
       if (this.disposed || !this.rpc.connected) return;
       if (parts) {
@@ -140,7 +155,7 @@ export class BoardPanel {
               this.bearerToken && this.initialOrigin && targetOrigin === this.initialOrigin
                 ? this.bearerToken
                 : undefined;
-            await this.connect(msg["url"], token);
+            await this.connect(msg["url"], token, true);
           }
           break;
         case "run":
@@ -161,8 +176,10 @@ export class BoardPanel {
           const x = parseClampedCoord(msg["x"]);
           const y = parseClampedCoord(msg["y"]);
           if (x === null || y === null) break;
+          const nowNs = await this.rpc.now(Core.Cpu0).catch(() => 0n);
           await this.rpc.sendInput({
             core: Core.Cpu0,
+            atNs: nowNs + 10_000_000n,
             kind: InputKind.Tap,
             x,
             y,
@@ -172,8 +189,10 @@ export class BoardPanel {
         case "button": {
           const button = parseButtonIndex(msg["index"]);
           if (button === null) break;
+          const nowNs = await this.rpc.now(Core.Cpu0).catch(() => 0n);
           await this.rpc.sendInput({
             core: Core.Cpu0,
+            atNs: nowNs + 10_000_000n,
             kind: InputKind.Button,
             button,
           });
@@ -188,7 +207,8 @@ export class BoardPanel {
 
   private dispose(): void {
     this.disposed = true;
-    this.rpc.disconnect();
+    this.detachRpcListeners(this.rpc);
+    sharedRpcPool.release(this.rpcUrl);
     if (BoardPanel.current === this) BoardPanel.current = null;
   }
 

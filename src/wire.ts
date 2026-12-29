@@ -38,6 +38,11 @@ export enum RunMode {
   Finish = 4,
 }
 
+export enum Direction {
+  Fwd = 0,
+  Back = 1,
+}
+
 export enum InputKind {
   Tap = 0,
   Swipe = 1,
@@ -66,6 +71,7 @@ export enum Method {
   BoardParts = 0x0127,
   Seek = 0x012c,
   ConsoleInput = 0x0136,
+  Play = 0x0138,
   ResetImage = 0x013f,
 }
 
@@ -254,6 +260,20 @@ export function encodeRun(core: Core, mode: RunMode, budget = 0n): Uint8Array {
   view.setUint8(1, mode);
   view.setBigUint64(2, budget, true);
   return buf;
+}
+
+export function encodePlay(dir: Direction = Direction.Fwd, speedMilli = 0n): Uint8Array {
+  const buf = new Uint8Array(9);
+  const view = new DataView(buf.buffer);
+  view.setUint8(0, dir);
+  view.setBigUint64(1, speedMilli, true);
+  return buf;
+}
+
+export function decodeNow(data: Uint8Array): bigint {
+  if (data.length < 8) throw new Error("Truncated Now response");
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return view.getBigUint64(0, true);
 }
 
 export function encodeSubscribe(core: Core, topic: Topic, rateHz = 0): Uint8Array {

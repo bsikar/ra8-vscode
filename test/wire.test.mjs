@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
 import http from "node:http";
+import { PassThrough } from "node:stream";
 import test from "node:test";
+import dapLaunch from "../dist/dap-launch.js";
 import rpcMod from "../dist/rpc-client.js";
 import wire from "../dist/wire.js";
-const { Ra8RpcClient } = rpcMod;
+const { parseDapListeningPort, waitForDapReady } = dapLaunch;
+const { Ra8RpcClient, SharedRpcPool } = rpcMod;
 const {
   Core,
+  Direction,
   EventKind,
   Kind,
   Method,
@@ -18,11 +23,13 @@ const {
   decodeFault,
   decodeHello,
   decodeLedEvent,
+  decodeNow,
   decodeResponse,
   decodeUart,
   dirtyRectToRgba,
   encodeFrame,
   encodeHello,
+  encodePlay,
   encodeRequest,
   encodeRun,
   faultCodeName,
@@ -475,4 +482,169 @@ test("Ra8RpcClient copies small trailing partial frame out of oversized backing 
       client.disconnect();
     }
   );
+});
+
+test("Method.Play, encodePlay, and decodeNow match fw_rpc wire layout", () => {
+  assert.equal(Method.Play, 0x0138);
+  assert.equal(Direction.Fwd, 0);
+  assert.equal(Direction.Back, 1);
+
+  const play = encodePlay(Direction.Back, 2500n);
+  assert.equal(play.length, 9);
+  const pdv = new DataView(play.buffer);
+  assert.equal(pdv.getUint8(0), Direction.Back);
+  assert.equal(pdv.getBigUint64(1, true), 2500n);
+
+  const nowBuf = new Uint8Array(8);
+  new DataView(nowBuf.buffer).setBigUint64(0, 123_456_789n, true);
+  assert.equal(decodeNow(nowBuf), 123_456_789n);
+  assert.throws(() => decodeNow(new Uint8Array(4)), /Truncated Now response/);
+});
+
+function wsParseRequest(buf) {
+  const b1 = buf[1] & 0x7f;
+  let offset = 2;
+  if (b1 === 126) offset = 4;
+  else if (b1 === 127) offset = 10;
+  const mask = buf.subarray(offset, offset + 4);
+  const payloadLen = b1 < 126 ? b1 : b1 === 126 ? buf.readUInt16BE(2) : Number(buf.readBigUInt64BE(2));
+  const payload = Buffer.alloc(payloadLen);
+  for (let i = 0; i < payloadLen; i++) payload[i] = buf[offset + 4 + i] ^ mask[i % 4];
+  const kind = payload.readUInt16LE(4);
+  if (kind !== Kind.Request) return null;
+  return { id: payload.readUInt32LE(6), method: payload.readUInt16LE(10) };
+}
+
+function encodeOkResponse(id, body = new Uint8Array([1])) {
+  const env = new Uint8Array(9 + body.length);
+  const dv = new DataView(env.buffer);
+  dv.setUint32(0, id, true);
+  dv.setUint8(4, 0);
+  dv.setUint32(5, body.length, true);
+  env.set(body, 9);
+  return wsBinaryFrame(encodeFrame(Kind.Response, env));
+}
+
+function encodeErrResponse(id, code) {
+  const env = new Uint8Array(7);
+  const dv = new DataView(env.buffer);
+  dv.setUint32(0, id, true);
+  dv.setUint8(4, 1);
+  dv.setUint16(5, code, true);
+  return wsBinaryFrame(encodeFrame(Kind.Response, env));
+}
+
+test("Ra8RpcClient.run uses Method.Play, falls back on UnknownMethod, and honors explicit budget", async () => {
+  const seen = [];
+  let rejectPlay = false;
+  await withMockWsServer(
+    (socket) => {
+      socket.on("data", (chunk) => {
+        const req = wsParseRequest(chunk);
+        if (!req) {
+          socket.write(wsBinaryFrame(encodeFrame(Kind.Hello, encodeHello())));
+          return;
+        }
+        seen.push(req.method);
+        if (req.method === Method.Play && rejectPlay) {
+          socket.write(encodeErrResponse(req.id, RpcCode.UnknownMethod));
+        } else if (req.method === Method.Now) {
+          const b = new Uint8Array(8);
+          new DataView(b.buffer).setBigUint64(0, 999_000_000n, true);
+          socket.write(encodeOkResponse(req.id, b));
+        } else {
+          socket.write(encodeOkResponse(req.id));
+        }
+      });
+    },
+    async (url) => {
+      const client = new Ra8RpcClient();
+      await client.connect(url, { timeoutMs: 2000 });
+      assert.equal(await client.now(Core.Cpu0), 999_000_000n);
+      await client.run();
+      rejectPlay = true;
+      await client.run();
+      rejectPlay = false;
+      await client.run(250_000n);
+      assert.deepEqual(seen, [Method.Now, Method.Play, Method.Play, Method.Run, Method.Run]);
+      client.disconnect();
+    }
+  );
+});
+
+test("SharedRpcPool shares one WebSocket, dedupes connects, and disconnects on final release", async () => {
+  let upgrades = 0;
+  let serverCloses = 0;
+  const server = http.createServer((_req, res) => res.writeHead(404).end());
+  const sockets = new Set();
+  server.on("upgrade", (req, socket) => {
+    upgrades++;
+    sockets.add(socket);
+    socket.once("close", () => {
+      sockets.delete(socket);
+      serverCloses++;
+    });
+    const key = req.headers["sec-websocket-key"];
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    let greeted = false;
+    socket.on("data", (chunk) => {
+      if (!greeted) {
+        greeted = true;
+        socket.write(wsBinaryFrame(encodeFrame(Kind.Hello, encodeHello())));
+      } else if ((chunk[0] & 0x0f) === 0x08) {
+        socket.end(Buffer.from([0x88, 0x00]));
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const url = `ws://127.0.0.1:${port}`;
+  try {
+    const pool = new SharedRpcPool();
+    const a = pool.acquire(url);
+    const b = pool.acquire(url);
+    assert.equal(a, b);
+    const [ha, hb] = await Promise.all([pool.ensureConnected(url), pool.ensureConnected(url)]);
+    assert.equal(ha.magic, PROTOCOL_MAGIC);
+    assert.equal(hb.magic, PROTOCOL_MAGIC);
+    assert.equal(upgrades, 1);
+
+    pool.release(url);
+    assert.equal(a.connected, true);
+    pool.release(url);
+    assert.equal(a.connected, false);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(serverCloses, 1);
+  } finally {
+    for (const s of sockets) s.destroy();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("parseDapListeningPort and waitForDapReady resolve from stderr without TCP probe", async () => {
+  assert.equal(parseDapListeningPort("dap: listening on tcp:127.0.0.1:4711"), 4711);
+  assert.equal(parseDapListeningPort("dap: listening on tcp:[::1]:14711"), 14711);
+  assert.equal(parseDapListeningPort("starting up..."), null);
+
+  const fakeProc = new EventEmitter();
+  fakeProc.stderr = new PassThrough();
+  const ready = waitForDapReady(fakeProc, 4711, 1000);
+  fakeProc.stderr.write("dap: init\n");
+  fakeProc.stderr.write("dap: listening on tcp:127.0.0.1:14711\n");
+  assert.equal(await ready, 14711);
+
+  const failingProc = new EventEmitter();
+  failingProc.stderr = new PassThrough();
+  const failWait = waitForDapReady(failingProc, 4711, 1000);
+  failingProc.stderr.write("bind: AddressInUse\n");
+  failingProc.emit("exit", 1, null);
+  await assert.rejects(() => failWait, /AddressInUse/);
 });

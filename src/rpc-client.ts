@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import {
   type BoardParts,
   Core,
+  Direction,
   type DirtyRect,
   type Hello,
   Kind,
@@ -17,6 +18,7 @@ import {
   decodeEvent,
   decodeFault,
   decodeHello,
+  decodeNow,
   decodeResponse,
   decodeSessionEvent,
   decodeUart,
@@ -25,6 +27,7 @@ import {
   encodeFrame,
   encodeHello,
   encodeInput,
+  encodePlay,
   encodeRequest,
   encodeRun,
   encodeSeek,
@@ -249,7 +252,18 @@ export class Ra8RpcClient extends EventEmitter {
     return decodeBoardParts(await this.call(Method.BoardParts, encodeCoreOnly(Core.Cpu0)));
   }
 
-  public run(budget = 0n): Promise<Uint8Array> {
+  public async now(core = Core.Cpu0): Promise<bigint> {
+    return decodeNow(await this.call(Method.Now, encodeCoreOnly(core)));
+  }
+
+  public async run(budget = 0n): Promise<Uint8Array> {
+    if (budget === 0n) {
+      try {
+        return await this.call(Method.Play, encodePlay(Direction.Fwd, 0n));
+      } catch (err) {
+        if (!(err instanceof Error) || err.message !== "RPC error code 1") throw err;
+      }
+    }
     return this.call(Method.Run, encodeRun(Core.Cpu0, RunMode.Cont, budget));
   }
 
@@ -296,6 +310,7 @@ export class Ra8RpcClient extends EventEmitter {
         }
         this.hello = h;
         onHello(h);
+        this.emit("connected", h);
       } else if (f.kind === Kind.Response) {
         const r = decodeResponse(f.payload);
         const wait = this.pending.get(r.id);
@@ -324,3 +339,64 @@ export class Ra8RpcClient extends EventEmitter {
     this.pending.clear();
   }
 }
+
+interface SharedRpcEntry {
+  client: Ra8RpcClient;
+  refs: number;
+  connectPromise: Promise<Hello> | null;
+}
+
+/**
+ * Ref-counted pool keyed by wsUrl so co-open views (Board Panel + UART Console)
+ * share one controller WebSocket instead of demoting the second client to observer.
+ */
+export class SharedRpcPool {
+  private readonly entries = new Map<string, SharedRpcEntry>();
+
+  public acquire(wsUrl: string): Ra8RpcClient {
+    let entry = this.entries.get(wsUrl);
+    if (!entry) {
+      entry = { client: new Ra8RpcClient(), refs: 0, connectPromise: null };
+      this.entries.set(wsUrl, entry);
+    }
+    entry.refs++;
+    return entry.client;
+  }
+
+  public async ensureConnected(
+    wsUrl: string,
+    opts?: { bearerToken?: string; observer?: boolean; timeoutMs?: number; force?: boolean }
+  ): Promise<Hello | null> {
+    const entry = this.entries.get(wsUrl);
+    if (!entry) return null;
+    if (!opts?.force && entry.client.connected) return null;
+    if (opts?.force || !entry.connectPromise) {
+      const promise = entry.client.connect(wsUrl, opts).finally(() => {
+        if (entry.connectPromise === promise) entry.connectPromise = null;
+      });
+      entry.connectPromise = promise;
+    }
+    return entry.connectPromise;
+  }
+
+  public release(wsUrl: string): void {
+    const entry = this.entries.get(wsUrl);
+    if (!entry) return;
+    entry.refs--;
+    if (entry.refs <= 0) {
+      this.entries.delete(wsUrl);
+      entry.connectPromise = null;
+      entry.client.disconnect();
+    }
+  }
+
+  public disposeAll(): void {
+    for (const entry of this.entries.values()) {
+      entry.connectPromise = null;
+      entry.client.disconnect();
+    }
+    this.entries.clear();
+  }
+}
+
+export const sharedRpcPool = new SharedRpcPool();
