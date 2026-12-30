@@ -366,6 +366,7 @@ test("Ra8RpcClient reconnect during in-flight auth ticket fetch does not leak or
     staleTicketStartedResolve = resolve;
   });
   const upgradeUrls = [];
+  const upgradeProtocols = [];
 
   const server = http.createServer((req, res) => {
     if (req.url === "/auth/ws-ticket" && req.method === "POST") {
@@ -383,6 +384,7 @@ test("Ra8RpcClient reconnect during in-flight auth ticket fetch does not leak or
   const sockets = new Set();
   server.on("upgrade", (req, socket) => {
     upgradeUrls.push(req.url);
+    upgradeProtocols.push(req.headers["sec-websocket-protocol"]);
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
     const key = req.headers["sec-websocket-key"];
@@ -390,8 +392,13 @@ test("Ra8RpcClient reconnect during in-flight auth ticket fetch does not leak or
       .createHash("sha1")
       .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
       .digest("base64");
+    const protoHdr = req.headers["sec-websocket-protocol"];
+    const selected =
+      typeof protoHdr === "string" && protoHdr.split(",").map((s) => s.trim()).includes("ra8-rpc")
+        ? "Sec-WebSocket-Protocol: ra8-rpc\r\n"
+        : "";
     socket.write(
-      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${selected}\r\n`
     );
     socket.once("data", () => {
       socket.write(wsBinaryFrame(encodeFrame(Kind.Hello, encodeHello())));
@@ -415,7 +422,8 @@ test("Ra8RpcClient reconnect during in-flight auth ticket fetch does not leak or
     const hello = await second;
     assert.equal(hello.magic, PROTOCOL_MAGIC);
     assert.equal(client.connected, true);
-    assert.deepEqual(upgradeUrls, ["/?ticket=fresh-ticket"]);
+    assert.deepEqual(upgradeUrls, ["/"]);
+    assert.deepEqual(upgradeProtocols, ["ra8-rpc, ra8-ticket.fresh-ticket"]);
     client.disconnect();
   } finally {
     for (const s of sockets) s.destroy();
@@ -575,6 +583,10 @@ test("Ra8RpcClient.run uses Method.Play, falls back on UnknownMethod, and honors
 test("SharedRpcPool shares one WebSocket, dedupes connects, and disconnects on final release", async () => {
   let upgrades = 0;
   let serverCloses = 0;
+  let resolveServerClosed;
+  const serverClosed = new Promise((r) => {
+    resolveServerClosed = r;
+  });
   const server = http.createServer((_req, res) => res.writeHead(404).end());
   const sockets = new Set();
   server.on("upgrade", (req, socket) => {
@@ -583,6 +595,7 @@ test("SharedRpcPool shares one WebSocket, dedupes connects, and disconnects on f
     socket.once("close", () => {
       sockets.delete(socket);
       serverCloses++;
+      resolveServerClosed();
     });
     const key = req.headers["sec-websocket-key"];
     const accept = crypto
@@ -620,7 +633,7 @@ test("SharedRpcPool shares one WebSocket, dedupes connects, and disconnects on f
     assert.equal(a.connected, true);
     pool.release(url);
     assert.equal(a.connected, false);
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await serverClosed;
     assert.equal(serverCloses, 1);
   } finally {
     for (const s of sockets) s.destroy();

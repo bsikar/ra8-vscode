@@ -336,7 +336,7 @@ test("Ra8RpcClient.getColorDisplaySnapshot handles RGBA8888, TooLong->PNG fallba
       mode = "unknown";
       await assert.rejects(
         () => client.getColorDisplaySnapshot(DisplayFormat.Png),
-        (err) => err instanceof RpcError && err.code === RpcCode.UnknownMethod && err.message === "RPC error code 1"
+        (err) => err instanceof RpcError && err.code === RpcCode.UnknownMethod && err.message === "Unknown RPC method (code 1)"
       );
 
       assert.deepEqual(seenFormats, [

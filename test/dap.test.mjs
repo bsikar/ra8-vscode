@@ -213,10 +213,10 @@ test("package.json schema declares trust capabilities, DAP options, menus, and W
   assert.equal(pkg.capabilities.untrustedWorkspaces.supported, "limited");
   assert.ok(pkg.capabilities.untrustedWorkspaces.restrictedConfigurations.includes("ra8.emulatorPath"));
   assert.equal(pkg.contributes.configuration.properties["ra8.emulatorPath"].scope, "machine");
-  assert.equal(pkg.scripts["vscode:prepublish"], "npm run build");
+  assert.equal(pkg.scripts["vscode:prepublish"], "npm run clean && tsc -p tsconfig.json --sourceMap false");
 
   const bpLangs = pkg.contributes.breakpoints.map((b) => b.language);
-  assert.deepEqual(bpLangs, ["zig", "c", "cpp"]);
+  assert.deepEqual(bpLangs, ["zig", "c", "cpp", "arm", "asm", "assembly", "gas", "rust"]);
 
   const dbg = pkg.contributes.debuggers[0];
   assert.equal(dbg.type, "ra8");
@@ -258,8 +258,18 @@ test("package.json schema declares trust capabilities, DAP options, menus, and W
 
   assert.ok(
     pkg.contributes.menus["debug/toolBar"].some(
-      (m) => m.command === "ra8.stepBack" && m.when.includes("ra8.supportsStepBack")
+      (m) => m.command === "ra8.openBoard" && m.when.includes("debugType == 'ra8'")
     )
+  );
+  assert.ok(
+    pkg.contributes.menus["debug/toolBar"].some(
+      (m) => m.command === "ra8.openUart" && m.when.includes("debugType == 'ra8'")
+    )
+  );
+  assert.equal(
+    pkg.contributes.menus["debug/toolBar"].some((m) => m.command === "ra8.stepBack"),
+    false,
+    "debug/toolBar must not duplicate VS Code native Step Back button"
   );
   assert.ok(
     pkg.contributes.menus["debug/callstack/context"].some(
@@ -268,6 +278,6 @@ test("package.json schema declares trust capabilities, DAP options, menus, and W
   );
 
   const cfgProps = pkg.contributes.configuration.properties;
-  assert.equal(cfgProps["ra8.webUrl"].default, "http://127.0.0.1:4567");
+  assert.equal(cfgProps["ra8.webUrl"].default, "http://127.0.0.1:8080");
   assert.deepEqual(cfgProps["ra8.webOpenMode"].enum, ["external", "webview"]);
 });

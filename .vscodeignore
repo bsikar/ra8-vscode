@@ -1,10 +1,14 @@
 .git/**
 .github/**
+.vscode/**
+.vscode-test/**
+.gitignore
 docs/**
 node_modules/**
 src/**
 test/**
 dist/**/*.map
+*.map
 package-lock.json
 tsconfig.json
 *.vsix
