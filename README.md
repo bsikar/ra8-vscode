@@ -52,6 +52,8 @@ npm ci && npm run typecheck && npm test
 npx @vscode/vsce package
 ```
 
+Part of the [RA8 ecosystem](https://github.com/search?q=user%3Absikar+topic%3Ara8&type=repositories).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
