@@ -9,17 +9,44 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+          cache: npm
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run vscode:prepublish
+      - name: Verify prepublish output has no source maps
+        shell: bash
+        run: |
+          if find dist -name '*.map' | grep -q .; then
+            echo "Unexpected .map files in dist/ after vscode:prepublish"
+            exit 1
+          fi
+      - name: VSIX packaging file list smoke check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          files=$(npx --yes @vscode/vsce ls)
+          echo "$files"
+          echo "$files" | grep -q '^dist/extension\.js$'
+          echo "$files" | grep -q '^package\.nls\.json$'
+          if echo "$files" | grep -Eq '^(docs/|src/|test/|\.vscode/|\.gitignore|.*\.map$)'; then
+            echo "Unexpected excluded files found in VSIX file list"
+            exit 1
+          fi

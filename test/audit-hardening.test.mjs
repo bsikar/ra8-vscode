@@ -445,7 +445,18 @@ test("createUartController guards open/close against double-release and backfill
       ctrl.open();
       ctrl.open(); // duplicate open must be ignored
 
-      await new Promise((resolve) => setTimeout(resolve, 80));
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error("timeout waiting for uart attach")), 1500);
+        const check = () => {
+          if (output.join("").includes("[ra8-uart] attached")) {
+            clearTimeout(t);
+            resolve();
+          } else {
+            setImmediate(check);
+          }
+        };
+        check();
+      });
       assert.equal(boardClient.connected, true);
       assert.ok(output.join("").includes("early-boot\r\n"));
       assert.ok(output.join("").includes("[ra8-uart] attached"));

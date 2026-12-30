@@ -1,8 +1,53 @@
 import type { ChildProcess } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { isLoopbackHostname } from "./wire";
 
-const DAP_LISTENING_RE = /listening on tcp:(?:\[[^\]]+\]|[^\s:]+):(\d+)(?:\s|$)/i;
+const DAP_LISTENING_RE = /listening on tcp:(\[[^\]]+\]|[^\s:]+):(\d+)(?:\s|$)/i;
+const DAP_ERROR_LINE_RE = /\b(?:failed|error|cannot|unable|refused|addressinuse)\b/i;
 const PART_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const HOST_RE = /^[^\s\x00-\x1f]+$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f]/;
+const MAX_STDERR_LINE_BUF = 16_384;
+const MAX_STDERR_TAIL = 512;
+
+const KNOWN_LAUNCH_KEYS = new Set([
+  "type",
+  "request",
+  "name",
+  "program",
+  "part",
+  "history",
+  "historyFrames",
+  "cpu1",
+  "boardProfile",
+  "cwd",
+  "port",
+  "stopOnEntry",
+  "emulatorPath",
+  "noDebug",
+  "preLaunchTask",
+  "postDebugTask",
+  "presentation",
+  "internalConsoleOptions",
+  "suppressMultipleSessionWarning",
+  "serverReadyAction",
+]);
+
+const KNOWN_ATTACH_KEYS = new Set([
+  "type",
+  "request",
+  "name",
+  "host",
+  "port",
+  "stopOnEntry",
+  "preLaunchTask",
+  "postDebugTask",
+  "presentation",
+  "internalConsoleOptions",
+  "suppressMultipleSessionWarning",
+]);
 
 export type SteppingGranularity = "statement" | "line" | "instruction";
 
@@ -10,6 +55,7 @@ export interface DapLaunchConfig {
   part?: unknown;
   port?: unknown;
   history?: unknown;
+  historyFrames?: unknown;
   cpu1?: unknown;
   boardProfile?: unknown;
   cwd?: unknown;
@@ -18,6 +64,49 @@ export interface DapLaunchConfig {
 export interface DapAttachConfig {
   host?: unknown;
   port?: unknown;
+}
+
+export interface DapEndpoint {
+  host: string;
+  port: number;
+}
+
+/**
+ * Expand leading `~`, `~/...`, or `~\...` to the user's home directory.
+ */
+export function expandHomePath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+export function isLoopbackHost(host: string): boolean {
+  return isLoopbackHostname(host);
+}
+
+/**
+ * Surrogate-pair-safe tail slice so multi-byte UTF-8 / astral characters
+ * are never split into an orphaned low surrogate when truncating diagnostics.
+ */
+export function safeTailSlice(text: string, maxUnits = MAX_STDERR_TAIL): string {
+  if (text.length <= maxUnits) return text;
+  let start = text.length - maxUnits;
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff && start + 1 < text.length) {
+    start++;
+  }
+  return text.slice(start);
+}
+
+export function findUnknownConfigKeys(
+  cfg: Record<string, unknown>,
+  request: "launch" | "attach"
+): string[] {
+  const allowed = request === "attach" ? KNOWN_ATTACH_KEYS : KNOWN_LAUNCH_KEYS;
+  return Object.keys(cfg).filter((k) => !k.startsWith("__") && !allowed.has(k));
 }
 
 function parseLaunchPort(raw: unknown): number {
@@ -53,13 +142,32 @@ function parseOptionalString(raw: unknown, label: string): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-export function validateAttachConfig(cfg: DapAttachConfig): { host: string; port: number } {
+function parseOptionalPathArg(raw: unknown, label: string): string | null {
+  const val = parseOptionalString(raw, label);
+  if (!val) return null;
+  const expanded = expandHomePath(val);
+  if (expanded.startsWith("-") || CONTROL_CHAR_RE.test(expanded)) {
+    throw new Error(`Invalid DAP ${label}: path must not start with '-' or contain control characters`);
+  }
+  return expanded;
+}
+
+export function validateAttachConfig(
+  cfg: DapAttachConfig,
+  opts?: { trusted?: boolean }
+): { host: string; port: number } {
   const port = parseAttachPort(cfg.port);
   const hostRaw = cfg.host === undefined || cfg.host === null ? "127.0.0.1" : cfg.host;
   if (typeof hostRaw !== "string" || !HOST_RE.test(hostRaw.trim())) {
     throw new Error(`Invalid DAP attach host: ${String(hostRaw)}`);
   }
-  return { host: hostRaw.trim(), port };
+  const host = hostRaw.trim();
+  if (opts?.trusted === false && !isLoopbackHost(host)) {
+    throw new Error(
+      `Attaching to non-loopback DAP host "${host}" requires a trusted workspace (restricted to 127.0.0.1, localhost, or ::1 in Restricted Mode)`
+    );
+  }
+  return { host, port };
 }
 
 /**
@@ -75,11 +183,12 @@ export function buildDapArgs(cfg: DapLaunchConfig): string[] {
     }
     args.push("--part", part);
   }
-  const history = parseHistory(cfg.history);
+  const rawHistory = cfg.history !== undefined ? cfg.history : cfg.historyFrames;
+  const history = parseHistory(rawHistory);
   if (history !== null && history > 0) args.push("--history", String(history));
-  const cpu1 = parseOptionalString(cfg.cpu1, "cpu1");
+  const cpu1 = parseOptionalPathArg(cfg.cpu1, "cpu1");
   if (cpu1) args.push("--cpu1", cpu1);
-  const boardProfile = parseOptionalString(cfg.boardProfile, "boardProfile");
+  const boardProfile = parseOptionalPathArg(cfg.boardProfile, "boardProfile");
   if (boardProfile) args.push("--board-profile", boardProfile);
   args.push(String(parseLaunchPort(cfg.port)));
   return args;
@@ -105,40 +214,79 @@ export function buildStepBackArgs(
   return normalized ? { threadId, granularity: normalized } : { threadId };
 }
 
-export function parseDapListeningPort(line: string): number | null {
+export function parseDapListeningEndpoint(line: string): DapEndpoint | null {
+  if (DAP_ERROR_LINE_RE.test(line)) return null;
   const match = DAP_LISTENING_RE.exec(line);
   if (!match) return null;
-  const port = Number(match[1]);
-  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+  const rawHost = match[1]!;
+  const port = Number(match[2]);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  const host =
+    rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+  if (!HOST_RE.test(host)) return null;
+  return { host, port };
+}
+
+export function parseDapListeningPort(line: string): number | null {
+  return parseDapListeningEndpoint(line)?.port ?? null;
 }
 
 /**
  * Gracefully terminate a child DAP process (`SIGTERM`), escalating to `SIGKILL`
- * after `graceMs` if it does not exit.
+ * after `graceMs` if it does not exit. Registers the `exit` listener before
+ * calling `kill()` so synchronous exits or failed kills never leak timers.
  */
 export function terminateProcess(
   proc: Pick<ChildProcess, "kill" | "once" | "off" | "exitCode" | "signalCode">,
   graceMs = 1500
-): void {
-  if (proc.exitCode !== null || proc.signalCode !== null) return;
-  try {
-    proc.kill("SIGTERM");
-  } catch {
-    return;
-  }
-  const timer = setTimeout(() => {
-    proc.off("exit", onExit);
-    if (proc.exitCode === null && proc.signalCode === null) {
-      try {
-        proc.kill("SIGKILL");
-      } catch {
-        // Ignore already-exited child.
+): Promise<void> {
+  if (proc.exitCode !== null || proc.signalCode !== null) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
       }
+      proc.off("exit", onExit);
+      resolve();
+    };
+
+    const onExit = () => finish();
+
+    // Register exit handler BEFORE invoking kill() to avoid missing synchronous exits.
+    proc.once("exit", onExit);
+
+    let killed = false;
+    try {
+      killed = proc.kill("SIGTERM") !== false;
+    } catch {
+      finish();
+      return;
     }
-  }, graceMs);
-  if (typeof timer.unref === "function") timer.unref();
-  const onExit = () => clearTimeout(timer);
-  proc.once("exit", onExit);
+
+    if (settled || !killed || proc.exitCode !== null || proc.signalCode !== null) {
+      finish();
+      return;
+    }
+
+    timer = setTimeout(() => {
+      timer = null;
+      if (proc.exitCode === null && proc.signalCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          // Ignore already-exited child.
+        }
+      }
+      finish();
+    }, graceMs);
+    if (typeof timer.unref === "function") timer.unref();
+  });
 }
 
 /**
@@ -146,15 +294,17 @@ export function terminateProcess(
  * line on stderr instead of opening a TCP probe socket (which would consume its
  * single `accept()` call).
  */
-export function waitForDapReady(
+export function waitForDapEndpoint(
   proc: ChildProcess,
   requestedPort: number,
-  timeoutMs: number
-): Promise<number> {
+  timeoutMs: number,
+  opts?: { keepStderrOpen?: boolean }
+): Promise<DapEndpoint> {
   return new Promise((resolve, reject) => {
     let done = false;
     let buf = "";
     let stderrTail = "";
+    const decoder = new StringDecoder("utf8");
     const stderr = proc.stderr;
 
     const cleanup = () => {
@@ -164,12 +314,14 @@ export function waitForDapReady(
       if (stderr) stderr.off("data", onData);
     };
 
-    const finishOk = (port: number) => {
+    const finishOk = (endpoint: DapEndpoint) => {
       if (done) return;
       done = true;
       cleanup();
-      stderr?.resume();
-      resolve(port);
+      if (!opts?.keepStderrOpen) {
+        stderr?.resume();
+      }
+      resolve(endpoint);
     };
 
     const finishErr = (err: Error) => {
@@ -183,6 +335,8 @@ export function waitForDapReady(
       finishErr(new Error(`Failed to launch ra8_emulator dap: ${err.message}`));
 
     const onExit = (code: number | null, sig: NodeJS.Signals | null) => {
+      const remaining = decoder.end();
+      if (remaining) stderrTail = safeTailSlice(stderrTail + remaining, MAX_STDERR_TAIL);
       const detail = stderrTail.trim();
       const suffix = detail ? `: ${detail}` : "";
       finishErr(
@@ -191,24 +345,24 @@ export function waitForDapReady(
     };
 
     const checkCompleteLine = (line: string): boolean => {
-      const parsed = parseDapListeningPort(line);
+      const parsed = parseDapListeningEndpoint(line);
       if (parsed !== null) {
         finishOk(parsed);
-        return true;
-      }
-      if (/listening on tcp:/i.test(line) && requestedPort > 0 && requestedPort <= 65535) {
-        finishOk(requestedPort);
         return true;
       }
       return false;
     };
 
     const onData = (chunk: Buffer | string) => {
-      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      stderrTail = (stderrTail + text).slice(-512);
+      const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+      if (!text) return;
+      stderrTail = safeTailSlice(stderrTail + text, MAX_STDERR_TAIL);
       buf += text;
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() ?? "";
+      if (buf.length > MAX_STDERR_LINE_BUF) {
+        buf = safeTailSlice(buf, MAX_STDERR_LINE_BUF);
+      }
       for (const line of lines) {
         if (checkCompleteLine(line)) return;
       }
@@ -225,4 +379,13 @@ export function waitForDapReady(
     if (stderr) stderr.on("data", onData);
     else finishErr(new Error("ra8_emulator dap must be spawned with piped stderr"));
   });
+}
+
+export async function waitForDapReady(
+  proc: ChildProcess,
+  requestedPort: number,
+  timeoutMs: number
+): Promise<number> {
+  const endpoint = await waitForDapEndpoint(proc, requestedPort, timeoutMs);
+  return endpoint.port;
 }

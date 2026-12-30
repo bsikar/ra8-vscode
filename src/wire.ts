@@ -24,6 +24,7 @@ export const UART_CHANNEL_ITM = 254;
 export const UART_CHANNEL_ALL = 255;
 
 const RFC6455_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const SENSITIVE_QUERY_PARAMS = new Set(["ticket", "token", "access_token", "auth", "bearer"]);
 
 export enum Kind {
   Hello = 1,
@@ -218,6 +219,20 @@ export interface BoardParts {
 const textEnc = new TextEncoder();
 const textDec = new TextDecoder();
 
+export function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
+export function isLoopbackUrl(url: string | URL): boolean {
+  try {
+    const parsed = typeof url === "string" ? new URL(url.trim()) : url;
+    return isLoopbackHostname(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function isObserverCaps(caps: number): boolean {
   return ((caps >>> 0) & OBSERVER_CAP) !== 0;
 }
@@ -266,12 +281,15 @@ export function validateWebWorkbenchUrl(rawUrl: string): URL {
   if (u.protocol !== "http:" && u.protocol !== "https:") {
     throw new Error(`Unsupported web workbench URL scheme "${u.protocol}" (expected http: or https:)`);
   }
-  // Never propagate embedded credentials or auth query tokens into browser/iframe URLs.
+  // Never propagate embedded credentials, auth query tokens (any casing), or fragments into browser/iframe URLs.
   u.username = "";
   u.password = "";
-  for (const key of ["ticket", "token", "access_token", "auth", "bearer"]) {
-    u.searchParams.delete(key);
+  for (const key of Array.from(u.searchParams.keys())) {
+    if (SENSITIVE_QUERY_PARAMS.has(key.toLowerCase())) {
+      u.searchParams.delete(key);
+    }
   }
+  u.hash = "";
   return u;
 }
 
@@ -300,6 +318,25 @@ export function rgb565ToCssHex(rgb565: number): string {
   const g = (g6 << 2) | (g6 >> 4);
   const b = (b5 << 3) | (b5 >> 2);
   return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+}
+
+/**
+ * Compute WCAG 2.1 contrasting foreground (`#000000` or `#ffffff`) for a `#rrggbb` background.
+ */
+export function contrastTextForHex(hex: string): "#000000" | "#ffffff" {
+  const match = /^#([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})$/.exec(hex);
+  if (!match) return "#ffffff";
+  const linearize = (channelHex: string): number => {
+    const s = parseInt(channelHex, 16) / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const r = linearize(match[1]!);
+  const g = linearize(match[2]!);
+  const b = linearize(match[3]!);
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const contrastWhite = (1.0 + 0.05) / (lum + 0.05);
+  const contrastBlack = (lum + 0.05) / (0.0 + 0.05);
+  return contrastBlack >= contrastWhite ? "#000000" : "#ffffff";
 }
 
 export function encodeFrame(kind: Kind, payload: Uint8Array): Uint8Array {
@@ -418,6 +455,45 @@ export function faultCodeName(code: number): string {
       return "not_ready";
     default:
       return `code_${code}`;
+  }
+}
+
+export function rpcErrorMessage(code: number): string {
+  switch (code) {
+    case RpcCode.UnknownMethod:
+      return "Unknown RPC method";
+    case RpcCode.BadArgs:
+      return "Invalid RPC arguments";
+    case RpcCode.Failed:
+      return "RPC call failed";
+    case RpcCode.VersionMismatch:
+      return "Protocol version mismatch";
+    case RpcCode.BadMagic:
+      return "Invalid protocol magic";
+    case RpcCode.NotReady:
+      return "Target session not ready";
+    case AppCode.Refused:
+      return "Operation refused by emulator";
+    case AppCode.NoCore:
+      return "Requested CPU core is not available";
+    case AppCode.TooLong:
+      return "Payload too large (TooLong)";
+    case AppCode.History:
+      return "Time-travel history is not enabled (pass --history to ra8_emulator serve)";
+    case AppCode.NoSession:
+      return "No active emulator session";
+    case AppCode.ReadOnly:
+      return "Session is read-only (observer)";
+    case AppCode.Forbidden:
+      return "Operation forbidden";
+    case AppCode.LeaseRequired:
+      return "Controller lease required";
+    case AppCode.QuotaExceeded:
+      return "Execution quota exceeded";
+    case AppCode.EpochMismatch:
+      return "Session epoch mismatch";
+    default:
+      return `RPC error`;
   }
 }
 
@@ -607,7 +683,7 @@ export function decodeLabLogicSnapshot(data: Uint8Array): LabLogicSnapshot {
   };
 }
 
-export function encodeLabAudioPoll(sinceSeq = 0n, maxSamples = 2048): Uint8Array {
+export function encodeLabAudioPoll(sinceSeq = 0n, maxSamples = 8192): Uint8Array {
   const buf = new Uint8Array(12);
   const view = new DataView(buf.buffer);
   view.setBigUint64(0, sinceSeq, true);
@@ -667,14 +743,28 @@ export function decodeUartTail(data: Uint8Array): UartTailReply {
 export function decodeDirtyRect(data: Uint8Array): DirtyRect {
   if (data.length < 21) throw new Error("Truncated DirtyRect");
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const x = view.getUint16(1, true);
+  const y = view.getUint16(3, true);
+  const width = view.getUint16(5, true);
+  const height = view.getUint16(7, true);
+  if (
+    width > MAX_DISPLAY_DIM ||
+    height > MAX_DISPLAY_DIM ||
+    x + width > MAX_DISPLAY_DIM ||
+    y + height > MAX_DISPLAY_DIM
+  ) {
+    throw new Error(
+      `DirtyRect bounds exceed limit: (${x},${y})+${width}x${height} (max ${MAX_DISPLAY_DIM}x${MAX_DISPLAY_DIM})`
+    );
+  }
   const pixelLen = view.getUint32(17, true);
   if (data.length < 21 + pixelLen) throw new Error("Truncated DirtyRect pixels");
   return {
     core: view.getUint8(0) as Core,
-    x: view.getUint16(1, true),
-    y: view.getUint16(3, true),
-    width: view.getUint16(5, true),
-    height: view.getUint16(7, true),
+    x,
+    y,
+    width,
+    height,
     virtualNs: view.getBigUint64(9, true),
     pixels: data.subarray(21, 21 + pixelLen),
   };
@@ -729,6 +819,11 @@ export function decodeBoardParts(data: Uint8Array): BoardParts {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const panelWidth = view.getUint32(off.pos, true);
   const panelHeight = view.getUint32(off.pos + 4, true);
+  if (panelWidth > MAX_DISPLAY_DIM || panelHeight > MAX_DISPLAY_DIM) {
+    throw new Error(
+      `BoardParts dimensions exceed limit: ${panelWidth}x${panelHeight} (max ${MAX_DISPLAY_DIM}x${MAX_DISPLAY_DIM})`
+    );
+  }
   off.pos += 8;
   const ledNamesRaw = textDec.decode(readSlice(data, off));
   const ledColorsRaw = readSlice(data, off);
@@ -748,15 +843,21 @@ export function decodeBoardParts(data: Uint8Array): BoardParts {
 
 export function dirtyRectToRgba(rect: DirtyRect): Uint8Array {
   if (
+    !Number.isInteger(rect.x) ||
+    !Number.isInteger(rect.y) ||
     !Number.isInteger(rect.width) ||
     !Number.isInteger(rect.height) ||
+    rect.x < 0 ||
+    rect.y < 0 ||
     rect.width < 0 ||
     rect.height < 0 ||
     rect.width > MAX_DISPLAY_DIM ||
-    rect.height > MAX_DISPLAY_DIM
+    rect.height > MAX_DISPLAY_DIM ||
+    rect.x + rect.width > MAX_DISPLAY_DIM ||
+    rect.y + rect.height > MAX_DISPLAY_DIM
   ) {
     throw new Error(
-      `Invalid DirtyRect dimensions: ${rect.width}x${rect.height} (max ${MAX_DISPLAY_DIM}x${MAX_DISPLAY_DIM})`
+      `Invalid DirtyRect dimensions: (${rect.x},${rect.y})+${rect.width}x${rect.height} (max ${MAX_DISPLAY_DIM}x${MAX_DISPLAY_DIM})`
     );
   }
   const count = rect.width * rect.height;
