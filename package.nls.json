@@ -1,7 +1,7 @@
 {
   "displayName": "RA8 Emulator",
-  "description": "Lean VS Code companion for ra8_emulator: Cortex-M DAP debugger, live full-color RGB GLCDC/e-paper board panel, target UART console, and Web Workbench launcher.",
-  "untrustedWorkspaces.description": "Launching local emulator binaries, using workspace-configured endpoints, or attaching DAP to non-loopback hosts requires a trusted workspace.",
+  "description": "Lean VS Code companion for ra8_emulator and ra8_probe: Cortex-M DAP debugging, live RGB GLCDC/e-paper board panel, target UART console, Web Workbench launcher, and native SWD hardware flashing/GDB server.",
+  "untrustedWorkspaces.description": "Launching local emulator or ra8_probe binaries, using workspace-configured endpoints, or attaching DAP to non-loopback hosts requires a trusted workspace.",
   "launch.program.description": "Path to Cortex-M firmware .elf image (CPU0).",
   "launch.part.description": "Target silicon or board alias (ra8d2, ra8p1, ra8e1, ra4t1, hx6538, cortex-m85, cortex-m55, cortex-m33, or board aliases such as fpb-ra8e1, fpb-ra4t1, grove-vision-ai-v2).",
   "launch.history.description": "Number of time-travel history frames to record (--history N). Requires a ra8_emulator build supporting --history.",
@@ -21,8 +21,17 @@
   "command.stepBack.title": "RA8: Step Back (Time-Travel)",
   "command.stepBackInstruction.title": "RA8: Step Back Instruction (Time-Travel)",
   "command.reverseContinue.title": "RA8: Reverse Continue (Time-Travel)",
+  "command.listProbes.title": "RA8: List Hardware Probes",
+  "command.flashHardware.title": "RA8: Flash Firmware to Hardware",
+  "command.startProbeGdb.title": "RA8: Start Hardware GDB Server",
+  "command.stopProbeGdb.title": "RA8: Stop Hardware GDB Server",
   "config.emulatorPath.description": "Path to the ra8_emulator executable (supports leading ~ expansion).",
   "config.serveUrl.description": "WebSocket URL (ws:// or wss://) of ra8_emulator serve --listen tcp:127.0.0.1:4567.",
   "config.webUrl.description": "HTTP/HTTPS URL of the ra8_emulator --web Workbench (default http://127.0.0.1:8080).",
-  "config.webOpenMode.description": "Open the RA8 Web Workbench in an external browser (recommended) or an embedded sandboxed webview."
+  "config.webOpenMode.description": "Open the RA8 Web Workbench in an external browser (recommended) or an embedded sandboxed webview.",
+  "config.probePath.description": "Path to the ra8_probe executable from bsikar/ra8-probe (supports leading ~ expansion).",
+  "config.probeTarget.description": "Optional default Renesas RA hardware target for ra8_probe (ra8d2, ra8p1, ra8e1, ra4t1, or leave empty to prompt/auto-detect).",
+  "config.probeGdbHost.description": "Bind host for ra8_probe gdb (default 127.0.0.1; restricted to loopback in untrusted workspaces).",
+  "config.probeGdbPort.description": "TCP port for ra8_probe gdb RSP server (default 2331; 0 selects an ephemeral OS-assigned port).",
+  "config.probeSpeedKhz.description": "SWD clock frequency in kHz for ra8_probe flash and gdb operations (default 1000)."
 }
