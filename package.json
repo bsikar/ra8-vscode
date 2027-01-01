@@ -22,6 +22,9 @@
     "emulator",
     "debugger",
     "dap",
+    "gdb",
+    "swd",
+    "cmsis-dap",
     "uart",
     "zig"
   ],
@@ -37,6 +40,8 @@
       "supported": "limited",
       "restrictedConfigurations": [
         "ra8.emulatorPath",
+        "ra8.probePath",
+        "ra8.probeGdbHost",
         "ra8.serveUrl",
         "ra8.webUrl"
       ],
@@ -226,6 +231,26 @@
         "command": "ra8.reverseContinue",
         "title": "%command.reverseContinue.title%",
         "icon": "$(debug-reverse-continue)"
+      },
+      {
+        "command": "ra8.listProbes",
+        "title": "%command.listProbes.title%",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "ra8.flashHardware",
+        "title": "%command.flashHardware.title%",
+        "icon": "$(zap)"
+      },
+      {
+        "command": "ra8.startProbeGdb",
+        "title": "%command.startProbeGdb.title%",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "ra8.stopProbeGdb",
+        "title": "%command.stopProbeGdb.title%",
+        "icon": "$(debug-stop)"
       }
     ],
     "keybindings": [
@@ -320,6 +345,36 @@
           ],
           "default": "external",
           "description": "%config.webOpenMode.description%"
+        },
+        "ra8.probePath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "ra8_probe",
+          "description": "%config.probePath.description%"
+        },
+        "ra8.probeTarget": {
+          "type": "string",
+          "default": "",
+          "description": "%config.probeTarget.description%"
+        },
+        "ra8.probeGdbHost": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "description": "%config.probeGdbHost.description%"
+        },
+        "ra8.probeGdbPort": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 2331,
+          "description": "%config.probeGdbPort.description%"
+        },
+        "ra8.probeSpeedKhz": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 50000,
+          "default": 1000,
+          "description": "%config.probeSpeedKhz.description%"
         }
       }
     }

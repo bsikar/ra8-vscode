@@ -4,6 +4,9 @@ All notable changes to `ra8-vscode` are documented in this file.
 
 ## [Unreleased]
 
+### Hardware Probe Integration (`ra8_probe`)
+- Added native [`bsikar/ra8-probe`](https://github.com/bsikar/ra8-probe) (`v0.1.0`) integration (`ra8.listProbes`, `ra8.flashHardware`, `ra8.startProbeGdb`, `ra8.stopProbeGdb`) with `ra8_probe list --json`, `ra8_probe flash --verify --reset --run --json`, and managed `ra8_probe gdb` (`127.0.0.1:2331`) lifecycle, deterministic exit-code diagnostics (`0`..`6`), workspace-trust gating, and `RA8 Probe` output channel logging (`RA8CI-547`).
+
 ### Security & Hardening
 - Raised `engines.vscode` to `^1.101.0` (Node 22 `globalThis.WebSocket` baseline) and pinned `@types/vscode` to `1.101.0`.
 - Restricted untrusted-workspace DAP `attach` sessions to loopback hosts (`127.0.0.1`, `localhost`, `::1`).

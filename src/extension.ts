@@ -20,6 +20,7 @@ import {
   validateAttachConfig,
   waitForDapEndpoint,
 } from "./dap-launch";
+import { Ra8ProbeManager } from "./probe-manager";
 import { sharedRpcPool } from "./rpc-client";
 import { disposeUartTerminal, openUartTerminal } from "./uart-terminal";
 import { type WebOpenMode, disposeWebWorkbench, openWebWorkbench } from "./web-workbench";
@@ -455,8 +456,13 @@ async function runReverseRequest(
   await sendRequest(args, true);
 }
 
+let activeProbeManager: Ra8ProbeManager | null = null;
+
 export function activate(context: vscode.ExtensionContext): void {
   const outputChannel = vscode.window.createOutputChannel("RA8 Emulator");
+  const probeOutputChannel = vscode.window.createOutputChannel("RA8 Probe");
+  const probeManager = new Ra8ProbeManager(probeOutputChannel);
+  activeProbeManager = probeManager;
   const factory = new Ra8DebugAdapterFactory(outputChannel);
   const configProvider = new Ra8DebugConfigurationProvider();
   const capabilityStore = new DapCapabilityStore();
@@ -499,9 +505,14 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     outputChannel,
+    probeOutputChannel,
+    probeManager,
     factory,
     {
       dispose: () => {
+        if (activeProbeManager === probeManager) {
+          activeProbeManager = null;
+        }
         BoardPanel.disposeCurrent();
         disposeWebWorkbench();
         disposeUartTerminal();
@@ -587,11 +598,25 @@ export function activate(context: vscode.ExtensionContext): void {
         { threadId: target.threadId },
         target.session
       );
-    })
+    }),
+    vscode.commands.registerCommand("ra8.listProbes", () => probeManager.listProbesInteractive()),
+    vscode.commands.registerCommand(
+      "ra8.flashHardware",
+      (opts?: { image?: string; target?: string; serial?: string }) =>
+        probeManager.flashFirmware(opts)
+    ),
+    vscode.commands.registerCommand(
+      "ra8.startProbeGdb",
+      (opts?: { host?: string; port?: number; target?: string; serial?: string }) =>
+        probeManager.startGdbServer(opts)
+    ),
+    vscode.commands.registerCommand("ra8.stopProbeGdb", () => probeManager.stopGdbServer())
   );
 }
 
 export function deactivate(): void {
+  activeProbeManager?.dispose();
+  activeProbeManager = null;
   BoardPanel.disposeCurrent();
   disposeWebWorkbench();
   disposeUartTerminal();
