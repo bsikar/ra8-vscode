@@ -79,7 +79,7 @@ export type TokenPrompter = (wsUrl: string, reason?: string) => Promise<string |
 
 /**
  * Single-pass live GLCDC/e-paper board panel for VS Code.
- * Renders full-color RGB frames via `0x01D2` (`display_snapshot` PNG / RGBA8888 / RGB565),
+ * Renders full-color RGB frames via `0x01D2` (`display_snapshot` PNG / RGBA8888),
  * falling back cleanly to `DirtyRect` events on older servers without `0x01D2`.
  */
 export class BoardPanel {

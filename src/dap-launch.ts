@@ -51,6 +51,53 @@ const KNOWN_ATTACH_KEYS = new Set([
 
 export type SteppingGranularity = "statement" | "line" | "instruction";
 
+export type DapExitKind = "legacy-unsupported-flags" | "usage-error" | "exit";
+
+export interface DapExitClassification {
+  kind: DapExitKind;
+  unsupportedFlags: string[];
+  canRetryWithoutHistory: boolean;
+  hint?: string;
+}
+
+export class DapLaunchError extends Error {
+  public readonly exitCode: number | null;
+  public readonly signal: NodeJS.Signals | null;
+  public readonly stderr: string;
+  public readonly kind: DapExitKind;
+  public readonly unsupportedFlags: string[];
+  public readonly canRetryWithoutHistory: boolean;
+
+  public constructor(
+    message: string,
+    info: {
+      exitCode: number | null;
+      signal: NodeJS.Signals | null;
+      stderr: string;
+      kind: DapExitKind;
+      unsupportedFlags: string[];
+      canRetryWithoutHistory: boolean;
+    }
+  ) {
+    super(message);
+    this.name = "DapLaunchError";
+    this.exitCode = info.exitCode;
+    this.signal = info.signal;
+    this.stderr = info.stderr;
+    this.kind = info.kind;
+    this.unsupportedFlags = info.unsupportedFlags;
+    this.canRetryWithoutHistory = info.canRetryWithoutHistory;
+  }
+}
+
+const DAP_USAGE_RE = /usage:\s+ra8_emulator\s+dap\b/i;
+const EXTENDED_DAP_FLAGS = ["--history", "--cpu1", "--board-profile"] as const;
+const FLAG_TO_LAUNCH_OPTION: Record<string, string> = {
+  "--history": '"history"',
+  "--cpu1": '"cpu1"',
+  "--board-profile": '"boardProfile"',
+};
+
 export interface DapLaunchConfig {
   part?: unknown;
   port?: unknown;
@@ -59,6 +106,12 @@ export interface DapLaunchConfig {
   cpu1?: unknown;
   boardProfile?: unknown;
   cwd?: unknown;
+  image?: unknown;
+}
+
+export interface StepBackArgsOptions {
+  /** Force `"instruction"` granularity for legacy `ra8_emulator` builds that reject statement stepping. */
+  instructionOnly?: boolean;
 }
 
 export interface DapAttachConfig {
@@ -172,7 +225,7 @@ export function validateAttachConfig(
 
 /**
  * Build CLI arguments for:
- * `ra8_emulator dap [--part NAME] [--history N] [--cpu1 IMAGE] [--board-profile PATH] PORT`
+ * `ra8_emulator dap [--part NAME] [--history N] [--cpu1 IMAGE] [--board-profile PATH] PORT [IMAGE]`
  */
 export function buildDapArgs(cfg: DapLaunchConfig): string[] {
   const args: string[] = ["dap"];
@@ -191,7 +244,84 @@ export function buildDapArgs(cfg: DapLaunchConfig): string[] {
   const boardProfile = parseOptionalPathArg(cfg.boardProfile, "boardProfile");
   if (boardProfile) args.push("--board-profile", boardProfile);
   args.push(String(parseLaunchPort(cfg.port)));
+  const image = parseOptionalPathArg(cfg.image, "image");
+  if (image) args.push(image);
   return args;
+}
+
+/**
+ * Return extended DAP CLI flags (`--history`, `--cpu1`, `--board-profile`) present in `args`.
+ */
+export function getExtendedDapFlags(args: readonly string[]): string[] {
+  const found: string[] = [];
+  for (const flag of EXTENDED_DAP_FLAGS) {
+    if (args.includes(flag)) found.push(flag);
+  }
+  return found;
+}
+
+/**
+ * Remove `--history <N>` from a DAP argv array while preserving all other flags and positional args.
+ */
+export function stripHistoryDapArg(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--history") {
+      i++;
+      continue;
+    }
+    out.push(args[i]!);
+  }
+  return out;
+}
+
+/**
+ * True when `stderr` contains the legacy `ra8_emulator dap` usage line that omits
+ * `--history`, `--cpu1`, and `--board-profile`.
+ */
+export function isLegacyDapUsage(stderr: string): boolean {
+  if (!DAP_USAGE_RE.test(stderr)) return false;
+  return (
+    !stderr.includes("--history") &&
+    !stderr.includes("--cpu1") &&
+    !stderr.includes("--board-profile")
+  );
+}
+
+/**
+ * Classify an early `ra8_emulator dap` process exit so callers can surface
+ * actionable diagnostics or recover cleanly from legacy CLI flag rejections.
+ */
+export function classifyDapExit(
+  stderr: string,
+  args?: readonly string[]
+): DapExitClassification {
+  const extended = args ? getExtendedDapFlags(args) : [];
+  if (isLegacyDapUsage(stderr) && extended.length > 0) {
+    const optionNames = extended.map((f) => FLAG_TO_LAUNCH_OPTION[f] ?? f).join(", ");
+    return {
+      kind: "legacy-unsupported-flags",
+      unsupportedFlags: extended,
+      canRetryWithoutHistory: extended.length === 1 && extended[0] === "--history",
+      hint: `Installed ra8_emulator does not support ${extended.join(", ")}. Update ra8_emulator or remove ${optionNames} from launch.json.`,
+    };
+  }
+  if (DAP_USAGE_RE.test(stderr)) {
+    const hasCpu1 = extended.includes("--cpu1");
+    return {
+      kind: "usage-error",
+      unsupportedFlags: [],
+      canRetryWithoutHistory: false,
+      hint: hasCpu1
+        ? 'Verify that "part" is a valid dual-core target (such as ra8d2, ra8p1, or hx6538) when using "cpu1", and check launch.json options.'
+        : 'Verify that "part" and all launch.json options are supported by your ra8_emulator build.',
+    };
+  }
+  return {
+    kind: "exit",
+    unsupportedFlags: [],
+    canRetryWithoutHistory: false,
+  };
 }
 
 export function normalizeGranularity(raw: unknown): SteppingGranularity | undefined {
@@ -204,12 +334,18 @@ export function normalizeGranularity(raw: unknown): SteppingGranularity | undefi
 /**
  * Build DAP `stepBack` request arguments.
  * Omits `granularity` by default so `ra8_emulator dap` uses statement-level stepping.
+ * When `opts.instructionOnly` is true (legacy builds that reject statement stepping),
+ * forces `granularity: "instruction"`.
  * Safely ignores non-granularity arguments (such as VS Code context menu objects).
  */
 export function buildStepBackArgs(
   threadId: number,
-  granularity?: unknown
+  granularity?: unknown,
+  opts?: StepBackArgsOptions
 ): { threadId: number; granularity?: SteppingGranularity } {
+  if (opts?.instructionOnly) {
+    return { threadId, granularity: "instruction" };
+  }
   const normalized = normalizeGranularity(granularity);
   return normalized ? { threadId, granularity: normalized } : { threadId };
 }
@@ -298,7 +434,7 @@ export function waitForDapEndpoint(
   proc: ChildProcess,
   requestedPort: number,
   timeoutMs: number,
-  opts?: { keepStderrOpen?: boolean }
+  opts?: { keepStderrOpen?: boolean; args?: readonly string[] }
 ): Promise<DapEndpoint> {
   return new Promise((resolve, reject) => {
     let done = false;
@@ -338,9 +474,21 @@ export function waitForDapEndpoint(
       const remaining = decoder.end();
       if (remaining) stderrTail = safeTailSlice(stderrTail + remaining, MAX_STDERR_TAIL);
       const detail = stderrTail.trim();
+      const classified = classifyDapExit(detail, opts?.args);
       const suffix = detail ? `: ${detail}` : "";
+      const hintSuffix = classified.hint ? ` (${classified.hint})` : "";
       finishErr(
-        new Error(`ra8_emulator dap exited early (code=${code ?? "null"}, signal=${sig ?? "null"})${suffix}`)
+        new DapLaunchError(
+          `ra8_emulator dap exited early (code=${code ?? "null"}, signal=${sig ?? "null"})${suffix}${hintSuffix}`,
+          {
+            exitCode: code,
+            signal: sig,
+            stderr: detail,
+            kind: classified.kind,
+            unsupportedFlags: classified.unsupportedFlags,
+            canRetryWithoutHistory: classified.canRetryWithoutHistory,
+          }
+        )
       );
     };
 
