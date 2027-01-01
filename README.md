@@ -85,7 +85,7 @@ npx @vscode/vsce package
 | [`bsikar/ra8-firmware`](https://github.com/bsikar/ra8-firmware) | Bare-metal Zig firmware for Renesas RA MCUs (`EK-RA8D2`, `FPB-RA8E1`, `FPB-RA4T1`, `RA8P1`): register-level HAL, RTOS, USB, TCP/IP, BLE, TLS, EIL, and HIL |
 | [`bsikar/ra8-emulator`](https://github.com/bsikar/ra8-emulator) | Cortex-M85/M55/M33 emulator and time-travel debugger in Zig (Ethos-U55 NPU, GDB/DAP, WebSocket RPC, MCP, Web UI) |
 | [`bsikar/ra8-hardware`](https://github.com/bsikar/ra8-hardware) | Open-hardware KiCad schematics, PCB layouts, `ngspice` simulations, and enclosures for RA8 boards (`RA8P1` e-reader/DAP and `RA8D2` espresso controller) |
-| [`bsikar/ra8-dap-ereader`](https://github.com/bsikar/ra8-dap-ereader) | Dual-core `RA8P1` e-reader, audiophile DAP, and 12 MP camera firmware, board BSP, `fw_os` apps, and `ra8-emulator` virtual twin |
+| [`bsikar/ra8-dap-ereader`](https://github.com/bsikar/ra8-dap-ereader) | Dual-core `RA8P1` e-reader, digital audio player (DAP), and 12 MP camera firmware, board BSP, `fw_os` apps, and `ra8-emulator` virtual twin |
 | [`bsikar/ra8-espresso-controller`](https://github.com/bsikar/ra8-espresso-controller) | Dual-core `RA8D2` firmware, safety controller, and `ra8-emulator` SIL/Web UI simulator for the Gaggia Classic E24 espresso machine |
 | [`bsikar/ra8-ci`](https://github.com/bsikar/ra8-ci) | Self-hosted multi-tier GitHub Actions control plane (Azure, GCP Spot, Proxmox, Hyper-V), shared Zig cache, telemetry dashboard, and leased HIL bench |
 | [`bsikar/ra8-vscode`](https://github.com/bsikar/ra8-vscode) | VS Code companion extension for `ra8-emulator` and `ra8-probe` (DAP debugger, live GLCDC/e-paper board panel, target UART, Web Workbench launcher, SWD flashing & GDB server) |
