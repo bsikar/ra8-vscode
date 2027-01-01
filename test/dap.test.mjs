@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import Module from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
@@ -8,14 +10,24 @@ import { fileURLToPath } from "node:url";
 import dapCapsMod from "../dist/dap-capabilities.js";
 import dapLaunch from "../dist/dap-launch.js";
 
-const { DapCapabilityStore } = dapCapsMod;
 const {
+  DAP_CAPABILITY_KEYS,
+  DapCapabilityStore,
+  parseUnsupportedGranularityResponse,
+} = dapCapsMod;
+const {
+  DapLaunchError,
   buildDapArgs,
   buildStepBackArgs,
+  classifyDapExit,
+  getExtendedDapFlags,
+  isLegacyDapUsage,
   normalizeGranularity,
   parseDapListeningPort,
+  stripHistoryDapArg,
   terminateProcess,
   validateAttachConfig,
+  waitForDapEndpoint,
   waitForDapReady,
 } = dapLaunch;
 
@@ -280,4 +292,509 @@ test("package.json schema declares trust capabilities, DAP options, menus, and W
   const cfgProps = pkg.contributes.configuration.properties;
   assert.equal(cfgProps["ra8.webUrl"].default, "http://127.0.0.1:8080");
   assert.deepEqual(cfgProps["ra8.webOpenMode"].enum, ["external", "webview"]);
+});
+
+test("RA8CI-495: buildDapArgs aligns with full CLI grammar including optional [IMAGE] and flag helpers", () => {
+  assert.deepEqual(
+    buildDapArgs({
+      part: "ra8p1",
+      history: 32,
+      cpu1: "zig-out/bin/cpu1.elf",
+      boardProfile: "boards/ra8p1.prof",
+      port: 4711,
+      image: "zig-out/bin/cpu0.elf",
+    }),
+    [
+      "dap",
+      "--part",
+      "ra8p1",
+      "--history",
+      "32",
+      "--cpu1",
+      "zig-out/bin/cpu1.elf",
+      "--board-profile",
+      "boards/ra8p1.prof",
+      "4711",
+      "zig-out/bin/cpu0.elf",
+    ]
+  );
+  assert.throws(() => buildDapArgs({ image: "--bad" }), /must not start with '-'/);
+
+  const fullArgs = [
+    "dap",
+    "--part",
+    "ra8d2",
+    "--history",
+    "64",
+    "--cpu1",
+    "cpu1.elf",
+    "--board-profile",
+    "board.prof",
+    "0",
+  ];
+  assert.deepEqual(getExtendedDapFlags(fullArgs), ["--history", "--cpu1", "--board-profile"]);
+  assert.deepEqual(stripHistoryDapArg(fullArgs), [
+    "dap",
+    "--part",
+    "ra8d2",
+    "--cpu1",
+    "cpu1.elf",
+    "--board-profile",
+    "board.prof",
+    "0",
+  ]);
+  assert.deepEqual(stripHistoryDapArg(["dap", "--part", "ra8d2", "0"]), [
+    "dap",
+    "--part",
+    "ra8d2",
+    "0",
+  ]);
+});
+
+test("RA8CI-495: classifyDapExit and waitForDapEndpoint diagnose legacy ra8_emulator CLI usage errors", async () => {
+  const legacyUsage = "usage: ra8_emulator dap [--part NAME] PORT [IMAGE]";
+  const modernUsage =
+    "usage: ra8_emulator dap [--part NAME] [--history N] [--cpu1 IMAGE] [--board-profile PATH] PORT [IMAGE]";
+
+  assert.equal(isLegacyDapUsage(legacyUsage), true);
+  assert.equal(isLegacyDapUsage(modernUsage), false);
+  assert.equal(isLegacyDapUsage("error: file not found"), false);
+
+  const historyOnly = classifyDapExit(legacyUsage, ["dap", "--part", "ra8d2", "--history", "64", "0"]);
+  assert.equal(historyOnly.kind, "legacy-unsupported-flags");
+  assert.deepEqual(historyOnly.unsupportedFlags, ["--history"]);
+  assert.equal(historyOnly.canRetryWithoutHistory, true);
+  assert.match(historyOnly.hint ?? "", /--history/);
+
+  const withCpu1 = classifyDapExit(legacyUsage, [
+    "dap",
+    "--part",
+    "ra8d2",
+    "--history",
+    "64",
+    "--cpu1",
+    "cpu1.elf",
+    "0",
+  ]);
+  assert.equal(withCpu1.kind, "legacy-unsupported-flags");
+  assert.deepEqual(withCpu1.unsupportedFlags, ["--history", "--cpu1"]);
+  assert.equal(withCpu1.canRetryWithoutHistory, false);
+  assert.match(withCpu1.hint ?? "", /--cpu1/);
+
+  const modernCpu1Err = classifyDapExit(modernUsage, [
+    "dap",
+    "--part",
+    "ra8e1",
+    "--cpu1",
+    "cpu1.elf",
+    "0",
+  ]);
+  assert.equal(modernCpu1Err.kind, "usage-error");
+  assert.equal(modernCpu1Err.canRetryWithoutHistory, false);
+  assert.match(modernCpu1Err.hint ?? "", /dual-core/);
+
+  // waitForDapEndpoint rejects with typed DapLaunchError carrying structured classification.
+  const proc = new EventEmitter();
+  proc.stderr = new PassThrough();
+  const wait = waitForDapEndpoint(proc, 0, 1000, {
+    args: ["dap", "--part", "ra8d2", "--history", "64", "0"],
+  });
+  proc.stderr.write(`${legacyUsage}\n`);
+  proc.emit("exit", 1, null);
+  await assert.rejects(
+    () => wait,
+    (err) =>
+      err instanceof DapLaunchError &&
+      err.kind === "legacy-unsupported-flags" &&
+      err.canRetryWithoutHistory === true &&
+      err.exitCode === 1 &&
+      /does not support --history/.test(err.message)
+  );
+});
+
+test("RA8CI-495: stepping granularity contract and DapCapabilityStore negotiation across PR #2432 and legacy dev", () => {
+  // instructionOnly option forces "instruction" granularity on legacy servers.
+  assert.deepEqual(buildStepBackArgs(1, undefined, { instructionOnly: true }), {
+    threadId: 1,
+    granularity: "instruction",
+  });
+  assert.deepEqual(buildStepBackArgs(1, "statement", { instructionOnly: true }), {
+    threadId: 1,
+    granularity: "instruction",
+  });
+  assert.deepEqual(buildStepBackArgs(1, "line", { instructionOnly: false }), {
+    threadId: 1,
+    granularity: "line",
+  });
+
+  // parseUnsupportedGranularityResponse detects forward & reverse granularity errors only.
+  assert.deepEqual(
+    parseUnsupportedGranularityResponse({
+      type: "response",
+      command: "next",
+      success: false,
+      message: "UnsupportedGranularity",
+    }),
+    { command: "next" }
+  );
+  assert.deepEqual(
+    parseUnsupportedGranularityResponse({
+      type: "response",
+      command: "stepBack",
+      success: false,
+      message: "error.UnsupportedGranularity",
+    }),
+    { command: "stepBack" }
+  );
+  assert.equal(
+    parseUnsupportedGranularityResponse({
+      type: "response",
+      command: "next",
+      success: true,
+    }),
+    null
+  );
+  assert.equal(
+    parseUnsupportedGranularityResponse({
+      type: "response",
+      command: "evaluate",
+      success: false,
+      message: "UnsupportedGranularity",
+    }),
+    null
+  );
+
+  // Exact 11-capability contract matching ra8-emulator PR #2432.
+  assert.deepEqual([...DAP_CAPABILITY_KEYS], [
+    "supportsConfigurationDoneRequest",
+    "supportsInstructionBreakpoints",
+    "supportsSteppingGranularity",
+    "supportsDisassembleRequest",
+    "supportsEvaluateForHovers",
+    "supportsReadMemoryRequest",
+    "supportsWriteMemoryRequest",
+    "supportsDataBreakpoints",
+    "supportsSetVariable",
+    "supportsStepBack",
+    "supportsRestartRequest",
+  ]);
+
+  const store = new DapCapabilityStore();
+
+  // 1) PR #2432 launch with --history 64: initialize omits supportsStepBack/supportsRestartRequest,
+  //    then post-launch capabilities event enables both BEFORE initialized event.
+  store.observeAdapterMessage("modern", {
+    type: "response",
+    command: "initialize",
+    success: true,
+    body: {
+      supportsConfigurationDoneRequest: true,
+      supportsInstructionBreakpoints: true,
+      supportsSteppingGranularity: true,
+      supportsDisassembleRequest: true,
+      supportsEvaluateForHovers: true,
+      supportsReadMemoryRequest: true,
+      supportsWriteMemoryRequest: true,
+      supportsDataBreakpoints: true,
+      supportsSetVariable: true,
+      exceptionBreakpointFilters: [],
+    },
+  });
+  assert.equal(store.supportsExtendedCapabilities("modern"), true);
+  assert.equal(store.supportsStepBack("modern"), false);
+  store.observeAdapterMessage("modern", {
+    type: "event",
+    event: "capabilities",
+    body: { capabilities: { supportsStepBack: true, supportsRestartRequest: true } },
+  });
+  assert.equal(store.observeAdapterMessage("modern", { type: "event", event: "initialized" }), null);
+  assert.equal(store.isInitialized("modern"), true);
+  assert.equal(store.supportsStepBack("modern"), true);
+  assert.equal(store.supportsRestartRequest("modern"), true);
+
+  // 2) Legacy origin/dev launch: only 3 capabilities in initialize, NO capabilities event before initialized.
+  store.observeAdapterMessage("legacy-launch", {
+    type: "response",
+    command: "initialize",
+    success: true,
+    body: {
+      supportsConfigurationDoneRequest: true,
+      supportsInstructionBreakpoints: true,
+      supportsSteppingGranularity: true,
+      exceptionBreakpointFilters: [],
+    },
+  });
+  assert.equal(store.supportsExtendedCapabilities("legacy-launch"), false);
+  assert.equal(store.get("legacy-launch")?.supportsStepBack, undefined);
+  const finalized = store.observeAdapterMessage("legacy-launch", {
+    type: "event",
+    event: "initialized",
+  });
+  assert.ok(finalized);
+  assert.equal(finalized.supportsStepBack, false);
+  assert.equal(finalized.supportsRestartRequest, false);
+  assert.equal(store.supportsStepBack("legacy-launch"), false);
+  assert.equal(store.isInitialized("legacy-launch"), true);
+
+  // 3) Legacy origin/dev attach with preloaded history: initialize already sets supportsStepBack=true.
+  store.observeAdapterMessage("legacy-attach", {
+    type: "response",
+    command: "initialize",
+    success: true,
+    body: {
+      supportsConfigurationDoneRequest: true,
+      supportsInstructionBreakpoints: true,
+      supportsSteppingGranularity: true,
+      supportsStepBack: true,
+      supportsRestartRequest: true,
+    },
+  });
+  assert.equal(store.observeAdapterMessage("legacy-attach", { type: "event", event: "initialized" }), null);
+  assert.equal(store.supportsStepBack("legacy-attach"), true);
+  assert.equal(store.supportsExtendedCapabilities("legacy-attach"), false);
+
+  // Observing UnsupportedGranularity flags session as instruction-only and clears on delete.
+  assert.equal(store.isInstructionOnlyStepping("legacy-attach"), false);
+  store.observeAdapterMessage("legacy-attach", {
+    type: "response",
+    command: "next",
+    success: false,
+    message: "UnsupportedGranularity",
+  });
+  assert.equal(store.isInstructionOnlyStepping("legacy-attach"), true);
+  store.delete("legacy-attach");
+  assert.equal(store.isInstructionOnlyStepping("legacy-attach"), false);
+  assert.equal(store.isInitialized("legacy-attach"), false);
+});
+
+test("RA8CI-495: mocked vscode E2E contract tests for legacy --history retry, --cpu1 rejection, and stepBack granularity recovery", async () => {
+  const registeredCommands = new Map();
+  let adapterFactory = null;
+  let trackerFactory = null;
+  const warnings = [];
+  const errors = [];
+  const contexts = [];
+  const spawnedCalls = [];
+
+  const mockVscode = {
+    DebugAdapterServer: class DebugAdapterServer {
+      constructor(port, host) {
+        this.port = port;
+        this.host = host;
+      }
+    },
+    l10n: {
+      t: (msg, ...args) => msg.replace(/\{(\d+)\}/g, (_m, i) => String(args[Number(i)] ?? "")),
+    },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ uri: { fsPath: os.tmpdir() } }],
+      getConfiguration: () => ({ get: (_k, def) => def }),
+    },
+    window: {
+      createOutputChannel: () => ({
+        append: () => {},
+        appendLine: () => {},
+        show: () => {},
+        dispose: () => {},
+      }),
+      showWarningMessage: async (msg) => {
+        warnings.push(msg);
+        return undefined;
+      },
+      showErrorMessage: async (msg) => {
+        errors.push(msg);
+        return undefined;
+      },
+    },
+    commands: {
+      registerCommand: (id, cb) => {
+        registeredCommands.set(id, cb);
+        return { dispose: () => registeredCommands.delete(id) };
+      },
+      executeCommand: async (cmd, key, val) => {
+        if (cmd === "setContext") contexts.push([key, val]);
+      },
+    },
+    debug: {
+      activeDebugSession: undefined,
+      activeStackItem: undefined,
+      registerDebugConfigurationProvider: () => ({ dispose: () => {} }),
+      registerDebugAdapterDescriptorFactory: (_t, f) => {
+        adapterFactory = f;
+        return { dispose: () => {} };
+      },
+      registerDebugAdapterTrackerFactory: (_t, f) => {
+        trackerFactory = f;
+        return { dispose: () => {} };
+      },
+      onDidChangeActiveDebugSession: () => ({ dispose: () => {} }),
+      onDidTerminateDebugSession: () => ({ dispose: () => {} }),
+    },
+  };
+
+  let spawnResponder = null;
+  const mockChildProcess = {
+    spawn: (bin, args, opts) => {
+      spawnedCalls.push({ bin, args: [...args], opts });
+      const proc = new EventEmitter();
+      proc.stdout = new PassThrough();
+      proc.stderr = new PassThrough();
+      proc.exitCode = null;
+      proc.signalCode = null;
+      proc.kill = (sig) => {
+        proc.signalCode = sig ?? "SIGTERM";
+        proc.emit("exit", null, proc.signalCode);
+        return true;
+      };
+      queueMicrotask(() => spawnResponder(proc, args));
+      return proc;
+    },
+  };
+
+  const origLoad = Module._load;
+  const extModulePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/extension.js");
+  delete Module._cache[extModulePath];
+  Module._load = function (request, parent, isMain) {
+    if (request === "vscode") return mockVscode;
+    if (request === "node:child_process" || request === "child_process") return mockChildProcess;
+    return origLoad.call(this, request, parent, isMain);
+  };
+
+  try {
+    const req = Module.createRequire(import.meta.url);
+    const { activate, deactivate } = req("../dist/extension.js");
+    const subs = [];
+    activate({ subscriptions: subs });
+
+    // Case 1: Legacy ra8_emulator rejects --history 64 -> factory warns & retries without --history.
+    spawnResponder = (proc, args) => {
+      if (args.includes("--history") || args.includes("--cpu1") || args.includes("--board-profile")) {
+        proc.stderr.write("usage: ra8_emulator dap [--part NAME] PORT [IMAGE]\n");
+        proc.exitCode = 1;
+        proc.emit("exit", 1, null);
+      } else {
+        proc.stderr.write("dap: listening on tcp:127.0.0.1:41234\n");
+      }
+    };
+
+    const desc = await adapterFactory.createDebugAdapterDescriptor({
+      id: "sess-history-retry",
+      type: "ra8",
+      configuration: {
+        type: "ra8",
+        request: "launch",
+        part: "ra8d2",
+        history: 64,
+        port: 0,
+      },
+    });
+    assert.equal(desc.host, "127.0.0.1");
+    assert.equal(desc.port, 41234);
+    assert.equal(spawnedCalls.length, 2);
+    assert.deepEqual(spawnedCalls[0].args, ["dap", "--part", "ra8d2", "--history", "64", "0"]);
+    assert.deepEqual(spawnedCalls[1].args, ["dap", "--part", "ra8d2", "0"]);
+    assert.equal(
+      warnings.some((w) => /does not support --history/.test(w)),
+      true
+    );
+    assert.equal(
+      warnings.some((w) => /exited unexpectedly/.test(w)),
+      false,
+      "startup retry must not emit spurious unexpected-exit warning"
+    );
+    adapterFactory.cleanupSession("sess-history-retry");
+
+    // Case 2: Legacy ra8_emulator rejects --cpu1 -> MUST NOT silently drop --cpu1; throws clear DapLaunchError.
+    spawnedCalls.length = 0;
+    await assert.rejects(
+      () =>
+        adapterFactory.createDebugAdapterDescriptor({
+          id: "sess-cpu1-fail",
+          type: "ra8",
+          configuration: {
+            type: "ra8",
+            request: "launch",
+            part: "ra8d2",
+            cpu1: "cpu1.elf",
+            port: 0,
+          },
+        }),
+      (err) =>
+        err instanceof DapLaunchError &&
+        err.kind === "legacy-unsupported-flags" &&
+        err.canRetryWithoutHistory === false &&
+        /does not support --cpu1/.test(err.message)
+    );
+    assert.equal(spawnedCalls.length, 1);
+
+    // Case 3: ra8.stepBack against a legacy server rejecting omitted granularity automatically
+    //         retries with granularity="instruction" and caches instruction-only mode for next call.
+    warnings.length = 0;
+    errors.length = 0;
+    const stepRequests = [];
+    const legacySession = {
+      id: "sess-legacy-step",
+      type: "ra8",
+      customRequest: async (command, args) => {
+        stepRequests.push({ command, args });
+        if (command === "stepBack" && args.granularity !== "instruction") {
+          throw new Error("UnsupportedGranularity");
+        }
+        return {};
+      },
+    };
+    const tracker = trackerFactory.createDebugAdapterTracker(legacySession);
+    mockVscode.debug.activeDebugSession = legacySession;
+    tracker.onDidSendMessage({
+      type: "response",
+      command: "initialize",
+      success: true,
+      body: {
+        supportsConfigurationDoneRequest: true,
+        supportsInstructionBreakpoints: true,
+        supportsSteppingGranularity: true,
+        supportsStepBack: true,
+        supportsRestartRequest: true,
+      },
+    });
+    tracker.onDidSendMessage({ type: "event", event: "initialized" });
+    assert.deepEqual(contexts[contexts.length - 1], ["ra8.supportsStepBack", true]);
+
+    await registeredCommands.get("ra8.stepBack")();
+    await registeredCommands.get("ra8.stepBack")();
+    assert.deepEqual(stepRequests, [
+      { command: "stepBack", args: { threadId: 1 } },
+      { command: "stepBack", args: { threadId: 1, granularity: "instruction" } },
+      { command: "stepBack", args: { threadId: 1, granularity: "instruction" } },
+    ]);
+    assert.equal(warnings.filter((w) => /instruction-level stepping/.test(w)).length, 1);
+    assert.equal(errors.length, 0);
+
+    // Case 4: Forward step UnsupportedGranularity on another session triggers one-time warning.
+    warnings.length = 0;
+    const fwdSession = { id: "sess-fwd-legacy", type: "ra8", customRequest: async () => ({}) };
+    const fwdTracker = trackerFactory.createDebugAdapterTracker(fwdSession);
+    fwdTracker.onDidSendMessage({
+      type: "response",
+      command: "next",
+      success: false,
+      message: "UnsupportedGranularity",
+    });
+    fwdTracker.onDidSendMessage({
+      type: "response",
+      command: "stepIn",
+      success: false,
+      message: "UnsupportedGranularity",
+    });
+    assert.equal(warnings.filter((w) => /received UnsupportedGranularity on next/.test(w)).length, 1);
+
+    tracker.onWillStopSession();
+    fwdTracker.onWillStopSession();
+    for (const d of subs) d.dispose?.();
+    deactivate();
+  } finally {
+    Module._load = origLoad;
+    delete Module._cache[extModulePath];
+  }
 });

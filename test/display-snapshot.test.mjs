@@ -121,11 +121,15 @@ async function withMockWsServer(onUpgrade, fn) {
   }
 }
 
-test("0x01D2 DisplaySnapshot wire codecs round-trip PNG, RGBA8888, RGB565, and enforce bounds", () => {
+test("0x01D2 DisplaySnapshot wire codecs round-trip PNG and RGBA8888, reject unknown format 2, and enforce bounds", () => {
   assert.equal(Method.DisplaySnapshot, 0x01d2);
   assert.equal(DisplayFormat.Png, 0);
   assert.equal(DisplayFormat.Rgba8888, 1);
-  assert.equal(DisplayFormat.Rgb565, 2);
+  assert.equal("Rgb565" in DisplayFormat, false);
+  assert.deepEqual(
+    Object.values(DisplayFormat).filter((v) => typeof v === "number"),
+    [0, 1]
+  );
   assert.equal(AppCode.Refused, 0x0100);
   assert.equal(AppCode.TooLong, 0x0102);
   assert.equal(AppCode.NoSession, 0x0104);
@@ -133,7 +137,8 @@ test("0x01D2 DisplaySnapshot wire codecs round-trip PNG, RGBA8888, RGB565, and e
   assert.deepEqual(Array.from(encodeDisplaySnapshot()), [0]);
   assert.deepEqual(Array.from(encodeDisplaySnapshot(DisplayFormat.Png)), [0]);
   assert.deepEqual(Array.from(encodeDisplaySnapshot(DisplayFormat.Rgba8888)), [1]);
-  assert.deepEqual(Array.from(encodeDisplaySnapshot(DisplayFormat.Rgb565)), [2]);
+  assert.throws(() => encodeDisplaySnapshot(2), /Unsupported DisplayFormat/);
+  assert.throws(() => encodeDisplaySnapshot(99), /Unsupported DisplayFormat/);
 
   const fakePng = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
   const pngSnap = decodeDisplaySnapshot(
@@ -169,18 +174,21 @@ test("0x01D2 DisplaySnapshot wire codecs round-trip PNG, RGBA8888, RGB565, and e
   assert.equal(rawSnap.format, DisplayFormat.Rgba8888);
   assert.deepEqual(Array.from(displaySnapshotToRgba(rawSnap)), Array.from(rgbaPixels));
 
-  // RGB565 red pixel (0xF800 -> lo=0x00, hi=0xF8)
-  const rgb565Snap = decodeDisplaySnapshot(
-    encodeDisplaySnapshotReply({
-      format: DisplayFormat.Rgb565,
-      width: 1,
-      height: 1,
-      frameSeq: 9n,
-      virtualNs: 2_000_000n,
-      bytes: Uint8Array.from([0x00, 0xf8]),
-    })
+  // Format 2 is not part of ra8-emulator's DisplayFormat enum (png=0, rgba8888=1) and must be rejected.
+  assert.throws(
+    () =>
+      decodeDisplaySnapshot(
+        encodeDisplaySnapshotReply({
+          format: 2,
+          width: 1,
+          height: 1,
+          frameSeq: 9n,
+          virtualNs: 2_000_000n,
+          bytes: Uint8Array.from([0x00, 0xf8]),
+        })
+      ),
+    /Unknown DisplaySnapshot format: 2/
   );
-  assert.deepEqual(Array.from(displaySnapshotToRgba(rgb565Snap)), [255, 0, 0, 255]);
 
   assert.equal(rgb565ToCssHex(0xf800), "#ff0000");
   assert.equal(rgb565ToCssHex(0x07e0), "#00ff00");

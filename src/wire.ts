@@ -115,7 +115,6 @@ export enum Method {
 export enum DisplayFormat {
   Png = 0,
   Rgba8888 = 1,
-  Rgb565 = 2,
 }
 
 export enum LogicFormat {
@@ -580,6 +579,9 @@ export function encodeConsoleInput(core: Core, bytes: Uint8Array): Uint8Array {
 }
 
 export function encodeDisplaySnapshot(format: DisplayFormat = DisplayFormat.Png): Uint8Array {
+  if (format !== DisplayFormat.Png && format !== DisplayFormat.Rgba8888) {
+    throw new Error(`Unsupported DisplayFormat: ${String(format)}`);
+  }
   return new Uint8Array([format]);
 }
 
@@ -587,11 +589,7 @@ export function decodeDisplaySnapshot(data: Uint8Array): DisplaySnapshot {
   if (data.length < 29) throw new Error("Truncated DisplaySnapshot");
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const format = view.getUint8(0);
-  if (
-    format !== DisplayFormat.Png &&
-    format !== DisplayFormat.Rgba8888 &&
-    format !== DisplayFormat.Rgb565
-  ) {
+  if (format !== DisplayFormat.Png && format !== DisplayFormat.Rgba8888) {
     throw new Error(`Unknown DisplaySnapshot format: ${format}`);
   }
   const width = view.getUint32(1, true);
@@ -611,13 +609,6 @@ export function decodeDisplaySnapshot(data: Uint8Array): DisplaySnapshot {
         `Invalid RGBA8888 DisplaySnapshot byte length: got ${bytes.length}, expected ${expected} for ${width}x${height}`
       );
     }
-  } else if (format === DisplayFormat.Rgb565) {
-    const expected = width * height * 2;
-    if (bytes.length !== expected) {
-      throw new Error(
-        `Invalid RGB565 DisplaySnapshot byte length: got ${bytes.length}, expected ${expected} for ${width}x${height}`
-      );
-    }
   }
   return { format, width, height, frameSeq, virtualNs, bytes };
 }
@@ -625,9 +616,6 @@ export function decodeDisplaySnapshot(data: Uint8Array): DisplaySnapshot {
 export function displaySnapshotToRgba(snap: DisplaySnapshot): Uint8Array | null {
   if (snap.format === DisplayFormat.Rgba8888) {
     return snap.bytes;
-  }
-  if (snap.format === DisplayFormat.Rgb565) {
-    return rgb565ToRgba(snap.bytes, snap.width * snap.height);
   }
   return null;
 }

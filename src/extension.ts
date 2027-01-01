@@ -4,13 +4,18 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import * as vscode from "vscode";
 import { BoardPanel } from "./board-panel";
-import { DapCapabilityStore } from "./dap-capabilities";
 import {
+  DapCapabilityStore,
+  parseUnsupportedGranularityResponse,
+} from "./dap-capabilities";
+import {
+  DapLaunchError,
   buildDapArgs,
   buildStepBackArgs,
   expandHomePath,
   findUnknownConfigKeys,
   isLoopbackHost,
+  stripHistoryDapArg,
   terminateProcess,
   validateAttachConfig,
   waitForDapEndpoint,
@@ -184,11 +189,41 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
       }
     }
 
+    let endpoint: { host: string; port: number };
+    try {
+      endpoint = await this.spawnAndWait(session.id, emuBin, args, cwdRaw, requestedPort);
+    } catch (err) {
+      if (err instanceof DapLaunchError && err.canRetryWithoutHistory) {
+        const fallbackArgs = stripHistoryDapArg(args);
+        this.outputChannel.appendLine(
+          `[dap] legacy ra8_emulator rejected --history; retrying without --history: ${emuBin} ${fallbackArgs.join(" ")}`
+        );
+        void vscode.window.showWarningMessage(
+          vscode.l10n.t(
+            "Installed ra8_emulator does not support --history (time-travel). Starting without reverse debugging â€” update ra8_emulator to enable time-travel."
+          )
+        );
+        endpoint = await this.spawnAndWait(session.id, emuBin, fallbackArgs, cwdRaw, requestedPort);
+      } else {
+        throw err;
+      }
+    }
+    return new vscode.DebugAdapterServer(endpoint.port, endpoint.host);
+  }
+
+  private async spawnAndWait(
+    sessionId: string,
+    emuBin: string,
+    args: string[],
+    cwdRaw: string | undefined,
+    requestedPort: number
+  ): Promise<{ host: string; port: number }> {
     this.outputChannel.appendLine(`[dap] spawning: ${emuBin} ${args.join(" ")}`);
     const proc = spawn(emuBin, args, { cwd: cwdRaw, stdio: ["ignore", "pipe", "pipe"] });
-    this.procs.set(session.id, proc);
-    if (requestedPort > 0) this.procPorts.set(session.id, requestedPort);
+    this.procs.set(sessionId, proc);
+    if (requestedPort > 0) this.procPorts.set(sessionId, requestedPort);
 
+    let startupComplete = false;
     const stdoutDecoder = new StringDecoder("utf8");
     const stderrDecoder = new StringDecoder("utf8");
     proc.stdout?.on("data", (chunk: Buffer | string) => {
@@ -201,8 +236,10 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
     });
 
     proc.once("error", (err: NodeJS.ErrnoException) => {
-      this.procs.delete(session.id);
-      this.procPorts.delete(session.id);
+      if (this.procs.get(sessionId) === proc) {
+        this.procs.delete(sessionId);
+        this.procPorts.delete(sessionId);
+      }
       this.outputChannel.appendLine(`[dap] spawn error: ${err.message}`);
       if (err.code === "ENOENT") {
         const winHint = process.platform === "win32" ? " (include .exe on Windows)" : "";
@@ -228,12 +265,14 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
       const tailErr = stderrDecoder.end();
       if (tailOut) this.outputChannel.append(tailOut);
       if (tailErr) this.outputChannel.append(tailErr);
-      this.procs.delete(session.id);
-      this.procPorts.delete(session.id);
+      if (this.procs.get(sessionId) === proc) {
+        this.procs.delete(sessionId);
+        this.procPorts.delete(sessionId);
+      }
       this.outputChannel.appendLine(
         `[dap] process exited (code=${code ?? "null"}, signal=${signal ?? "null"})`
       );
-      if (!this.intentionalExits.has(proc) && (code !== 0 || signal !== null)) {
+      if (startupComplete && !this.intentionalExits.has(proc) && (code !== 0 || signal !== null)) {
         this.outputChannel.show(true);
         void vscode.window
           .showWarningMessage(
@@ -250,14 +289,22 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
       }
     });
 
-    let endpoint: { host: string; port: number };
     try {
-      endpoint = await waitForDapEndpoint(proc, requestedPort, 5000, { keepStderrOpen: true });
+      const endpoint = await waitForDapEndpoint(proc, requestedPort, 5000, {
+        keepStderrOpen: true,
+        args,
+      });
+      startupComplete = true;
+      return endpoint;
     } catch (err) {
-      this.cleanupSession(session.id);
+      if (this.procs.get(sessionId) === proc) {
+        this.cleanupSession(sessionId);
+      } else {
+        this.intentionalExits.add(proc);
+        void terminateProcess(proc, 1500);
+      }
       throw err;
     }
-    return new vscode.DebugAdapterServer(endpoint.port, endpoint.host);
   }
 
   public cleanupSession(sessionId: string): void {
@@ -354,6 +401,7 @@ function syncStepBackContext(store: DapCapabilityStore, session?: vscode.DebugSe
 
 async function runReverseRequest(
   store: DapCapabilityStore,
+  warnedGranularitySessions: Set<string>,
   command: "stepBack" | "reverseContinue",
   args: Record<string, unknown>,
   session: vscode.DebugSession
@@ -367,20 +415,44 @@ async function runReverseRequest(
     );
     return;
   }
-  try {
-    await session.customRequest(command, args);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (/UnsupportedRequest/i.test(msg)) {
-      void vscode.window.showWarningMessage(
-        vscode.l10n.t(
-          'RA8 reverse debugging is unavailable on this session: set "history": 64 in launch.json (or pass --history N to ra8_emulator dap).'
-        )
-      );
-      return;
+  const sendRequest = async (
+    reqArgs: Record<string, unknown>,
+    allowGranularityFallback: boolean
+  ): Promise<void> => {
+    try {
+      await session.customRequest(command, reqArgs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        allowGranularityFallback &&
+        command === "stepBack" &&
+        reqArgs["granularity"] !== "instruction" &&
+        /UnsupportedGranularity/i.test(msg)
+      ) {
+        store.markInstructionOnlyStepping(session.id);
+        if (!warnedGranularitySessions.has(session.id)) {
+          warnedGranularitySessions.add(session.id);
+          void vscode.window.showWarningMessage(
+            vscode.l10n.t(
+              "This ra8_emulator build only supports instruction-level stepping; falling back to instruction granularity. Update ra8_emulator for DWARF statement stepping."
+            )
+          );
+        }
+        await sendRequest({ threadId: reqArgs["threadId"], granularity: "instruction" }, false);
+        return;
+      }
+      if (/UnsupportedRequest/i.test(msg)) {
+        void vscode.window.showWarningMessage(
+          vscode.l10n.t(
+            'RA8 reverse debugging is unavailable on this session: set "history": 64 in launch.json (or pass --history N to ra8_emulator dap).'
+          )
+        );
+        return;
+      }
+      void vscode.window.showErrorMessage(`RA8 ${command}: ${msg}`);
     }
-    void vscode.window.showErrorMessage(`RA8 ${command}: ${msg}`);
-  }
+  };
+  await sendRequest(args, true);
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -388,6 +460,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const factory = new Ra8DebugAdapterFactory(outputChannel);
   const configProvider = new Ra8DebugConfigurationProvider();
   const capabilityStore = new DapCapabilityStore();
+  const warnedGranularitySessions = new Set<string>();
 
   const trackerFactory: vscode.DebugAdapterTrackerFactory = {
     createDebugAdapterTracker(session: vscode.DebugSession): vscode.DebugAdapterTracker {
@@ -398,9 +471,24 @@ export function activate(context: vscode.ExtensionContext): void {
           if (updated && (!active || active.id === session.id)) {
             syncStepBackContext(capabilityStore, session);
           }
+          const granErr = parseUnsupportedGranularityResponse(message);
+          if (
+            granErr &&
+            granErr.command !== "stepBack" &&
+            !warnedGranularitySessions.has(session.id)
+          ) {
+            warnedGranularitySessions.add(session.id);
+            void vscode.window.showWarningMessage(
+              vscode.l10n.t(
+                "This ra8_emulator build only supports instruction-level stepping (received UnsupportedGranularity on {0}). Update ra8_emulator for DWARF statement stepping.",
+                granErr.command
+              )
+            );
+          }
         },
         onWillStopSession: () => {
           capabilityStore.delete(session.id);
+          warnedGranularitySessions.delete(session.id);
           syncStepBackContext(capabilityStore);
         },
       };
@@ -418,6 +506,7 @@ export function activate(context: vscode.ExtensionContext): void {
         disposeWebWorkbench();
         disposeUartTerminal();
         capabilityStore.clear();
+        warnedGranularitySessions.clear();
         sharedRpcPool.disposeAll();
       },
     },
@@ -428,6 +517,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.debug.onDidTerminateDebugSession((s) => {
       factory.cleanupSession(s.id);
       capabilityStore.delete(s.id);
+      warnedGranularitySessions.delete(s.id);
       syncStepBackContext(capabilityStore);
     }),
     vscode.commands.registerCommand("ra8.openBoard", async () => {
@@ -468,8 +558,11 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!target) return;
       await runReverseRequest(
         capabilityStore,
+        warnedGranularitySessions,
         "stepBack",
-        buildStepBackArgs(target.threadId, granularityOrContext),
+        buildStepBackArgs(target.threadId, granularityOrContext, {
+          instructionOnly: capabilityStore.isInstructionOnlyStepping(target.session.id),
+        }),
         target.session
       );
     }),
@@ -478,6 +571,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!target) return;
       await runReverseRequest(
         capabilityStore,
+        warnedGranularitySessions,
         "stepBack",
         buildStepBackArgs(target.threadId, "instruction"),
         target.session
@@ -488,6 +582,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!target) return;
       await runReverseRequest(
         capabilityStore,
+        warnedGranularitySessions,
         "reverseContinue",
         { threadId: target.threadId },
         target.session
