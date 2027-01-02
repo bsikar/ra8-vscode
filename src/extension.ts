@@ -20,8 +20,28 @@ import {
   validateAttachConfig,
   waitForDapEndpoint,
 } from "./dap-launch";
-import { Ra8ProbeManager } from "./probe-manager";
+import { Ra8TestController } from "./hil-runner";
+import {
+  PROBE_DEBUG_TYPE,
+  Ra8ProbeDebugAdapterFactory,
+  Ra8ProbeDebugConfigurationProvider,
+} from "./probe-debug";
+import {
+  type ProbeTreeNode,
+  Ra8ProbeManager,
+  Ra8ProbesTreeDataProvider,
+} from "./probe-manager";
 import { sharedRpcPool } from "./rpc-client";
+import {
+  disposeRttTerminal,
+  disposeVcomTerminal,
+  openRttTerminal,
+  openVcomTerminal,
+} from "./rtt-terminal";
+import {
+  type PeripheralTreeNode,
+  Ra8PeripheralsTreeDataProvider,
+} from "./svd-view";
 import { disposeUartTerminal, openUartTerminal } from "./uart-terminal";
 import { type WebOpenMode, disposeWebWorkbench, openWebWorkbench } from "./web-workbench";
 import { isLoopbackUrl, validateServeWsUrl } from "./wire";
@@ -182,7 +202,6 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
     });
     const requestedPort = Number(args[args.length - 1]);
 
-    // If restarting a fixed-port session, wait for the previous child to release the socket first.
     if (requestedPort > 0) {
       const priorExit = this.exitingByPort.get(requestedPort);
       if (priorExit) {
@@ -201,7 +220,7 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
         );
         void vscode.window.showWarningMessage(
           vscode.l10n.t(
-            "Installed ra8_emulator does not support --history (time-travel). Starting without reverse debugging â€” update ra8_emulator to enable time-travel."
+            "Installed ra8_emulator does not support --history (time-travel). Starting without reverse debugging — update ra8_emulator to enable time-travel."
           )
         );
         endpoint = await this.spawnAndWait(session.id, emuBin, fallbackArgs, cwdRaw, requestedPort);
@@ -337,9 +356,6 @@ class Ra8DebugAdapterFactory implements vscode.DebugAdapterDescriptorFactory, vs
   }
 }
 
-/**
- * Warn before sending a bearer token over unencrypted `ws://` to a non-loopback host.
- */
 async function confirmInsecureWsTokenIfNeeded(wsUrl: string): Promise<boolean> {
   const parsed = validateServeWsUrl(wsUrl);
   if (parsed.protocol === "ws:" && !isLoopbackUrl(parsed)) {
@@ -357,12 +373,6 @@ async function confirmInsecureWsTokenIfNeeded(wsUrl: string): Promise<boolean> {
   return true;
 }
 
-/**
- * Prompt for a bearer token. Returns:
- * - `undefined` if user pressed Escape (cancel action) or declined insecure `ws://`
- * - `""` if user left blank (proceed unauthenticated)
- * - non-empty string for bearer token (kept in memory only)
- */
 async function promptForBearerToken(wsUrl: string, reason?: string): Promise<string | undefined> {
   if (!(await confirmInsecureWsTokenIfNeeded(wsUrl))) {
     return undefined;
@@ -456,6 +466,33 @@ async function runReverseRequest(
   await sendRequest(args, true);
 }
 
+function extractProbeCmdOpts(
+  arg?: unknown
+): { serial?: string; target?: string; vcomPath?: string; image?: string } {
+  if (!arg || typeof arg !== "object") return {};
+  const node = arg as Partial<ProbeTreeNode> & {
+    serial?: string;
+    target?: string;
+    vcomPath?: string;
+    image?: string;
+  };
+  if (node.kind === "probe" && node.probe) {
+    return {
+      serial: node.probe.serial,
+      vcomPath: node.probe.vcom_path ?? undefined,
+    };
+  }
+  if (node.kind === "target" && node.preset) {
+    return { target: node.preset.board };
+  }
+  return {
+    serial: typeof node.serial === "string" ? node.serial : undefined,
+    target: typeof node.target === "string" ? node.target : undefined,
+    vcomPath: typeof node.vcomPath === "string" ? node.vcomPath : undefined,
+    image: typeof node.image === "string" ? node.image : undefined,
+  };
+}
+
 let activeProbeManager: Ra8ProbeManager | null = null;
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -463,8 +500,18 @@ export function activate(context: vscode.ExtensionContext): void {
   const probeOutputChannel = vscode.window.createOutputChannel("RA8 Probe");
   const probeManager = new Ra8ProbeManager(probeOutputChannel);
   activeProbeManager = probeManager;
+
   const factory = new Ra8DebugAdapterFactory(outputChannel);
   const configProvider = new Ra8DebugConfigurationProvider();
+  const probeDebugFactory = new Ra8ProbeDebugAdapterFactory(probeOutputChannel);
+  const probeDebugConfigProvider = new Ra8ProbeDebugConfigurationProvider(probeOutputChannel);
+  const probesTreeProvider = new Ra8ProbesTreeDataProvider(probeManager);
+  const peripheralsTreeProvider = new Ra8PeripheralsTreeDataProvider();
+  peripheralsTreeProvider.tryAutoLoadWorkspaceSvd();
+
+  const testController =
+    typeof vscode.tests?.createTestController === "function" ? new Ra8TestController() : null;
+
   const capabilityStore = new DapCapabilityStore();
   const warnedGranularitySessions = new Set<string>();
 
@@ -476,6 +523,14 @@ export function activate(context: vscode.ExtensionContext): void {
           const active = vscode.debug.activeDebugSession;
           if (updated && (!active || active.id === session.id)) {
             syncStepBackContext(capabilityStore, session);
+          }
+          if (
+            typeof message === "object" &&
+            message !== null &&
+            (message as { type?: string; event?: string }).type === "event" &&
+            (message as { event?: string }).event === "stopped"
+          ) {
+            void peripheralsTreeProvider.refreshAllLoaded();
           }
           const granErr = parseUnsupportedGranularityResponse(message);
           if (
@@ -503,11 +558,14 @@ export function activate(context: vscode.ExtensionContext): void {
 
   syncStepBackContext(capabilityStore);
 
-  context.subscriptions.push(
+  const registrations: vscode.Disposable[] = [
     outputChannel,
     probeOutputChannel,
     probeManager,
     factory,
+    probeDebugFactory,
+    probesTreeProvider,
+    peripheralsTreeProvider,
     {
       dispose: () => {
         if (activeProbeManager === probeManager) {
@@ -516,24 +574,51 @@ export function activate(context: vscode.ExtensionContext): void {
         BoardPanel.disposeCurrent();
         disposeWebWorkbench();
         disposeUartTerminal();
+        disposeRttTerminal();
+        disposeVcomTerminal();
         capabilityStore.clear();
         warnedGranularitySessions.clear();
         sharedRpcPool.disposeAll();
       },
     },
+    vscode.debug.registerDebugConfigurationProvider(PROBE_DEBUG_TYPE, probeDebugConfigProvider),
+    vscode.debug.registerDebugAdapterDescriptorFactory(PROBE_DEBUG_TYPE, probeDebugFactory),
+    vscode.debug.registerDebugAdapterTrackerFactory(PROBE_DEBUG_TYPE, trackerFactory),
     vscode.debug.registerDebugConfigurationProvider("ra8", configProvider),
     vscode.debug.registerDebugAdapterDescriptorFactory("ra8", factory),
     vscode.debug.registerDebugAdapterTrackerFactory("ra8", trackerFactory),
-    vscode.debug.onDidChangeActiveDebugSession((s) => syncStepBackContext(capabilityStore, s)),
+    vscode.debug.onDidChangeActiveDebugSession((s) => {
+      syncStepBackContext(capabilityStore, s);
+      if (s && (s.type === "ra8" || s.type === PROBE_DEBUG_TYPE)) {
+        void peripheralsTreeProvider.refreshAllLoaded();
+      }
+    }),
     vscode.debug.onDidTerminateDebugSession((s) => {
       factory.cleanupSession(s.id);
+      probeDebugFactory.cleanupSession(s.id);
       capabilityStore.delete(s.id);
       warnedGranularitySessions.delete(s.id);
       syncStepBackContext(capabilityStore);
     }),
+  ];
+
+  if (typeof vscode.window.registerTreeDataProvider === "function") {
+    registrations.push(
+      vscode.window.registerTreeDataProvider("ra8.probesView", probesTreeProvider),
+      vscode.window.registerTreeDataProvider("ra8.peripheralsView", peripheralsTreeProvider)
+    );
+  }
+  if (testController) {
+    registrations.push(testController);
+  }
+
+  context.subscriptions.push(
+    ...registrations,
     vscode.commands.registerCommand("ra8.openBoard", async () => {
       try {
-        const wsUrl = vscode.workspace.getConfiguration("ra8").get<string>("serveUrl", "ws://127.0.0.1:4567");
+        const wsUrl = vscode.workspace
+          .getConfiguration("ra8")
+          .get<string>("serveUrl", "ws://127.0.0.1:4567");
         const { cancelled, token } = await resolveInitialToken(wsUrl);
         if (cancelled) return;
         BoardPanel.open(wsUrl, token, promptForBearerToken);
@@ -544,7 +629,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand("ra8.openUart", async () => {
       try {
-        const wsUrl = vscode.workspace.getConfiguration("ra8").get<string>("serveUrl", "ws://127.0.0.1:4567");
+        const wsUrl = vscode.workspace
+          .getConfiguration("ra8")
+          .get<string>("serveUrl", "ws://127.0.0.1:4567");
         const { cancelled, token } = await resolveInitialToken(wsUrl);
         if (cancelled) return;
         openUartTerminal(wsUrl, token, (url) => promptForBearerToken(url, "Authentication required"));
@@ -600,17 +687,113 @@ export function activate(context: vscode.ExtensionContext): void {
       );
     }),
     vscode.commands.registerCommand("ra8.listProbes", () => probeManager.listProbesInteractive()),
-    vscode.commands.registerCommand(
-      "ra8.flashHardware",
-      (opts?: { image?: string; target?: string; serial?: string }) =>
-        probeManager.flashFirmware(opts)
+    vscode.commands.registerCommand("ra8.refreshProbes", () => probesTreeProvider.refresh()),
+    vscode.commands.registerCommand("ra8.probeInfo", (arg?: unknown) =>
+      probeManager.probeInfo(extractProbeCmdOpts(arg))
     ),
+    vscode.commands.registerCommand("ra8.flashHardware", (arg?: unknown) =>
+      probeManager.flashFirmware(extractProbeCmdOpts(arg))
+    ),
+    vscode.commands.registerCommand("ra8.verifyHardware", (arg?: unknown) =>
+      probeManager.verifyFirmware(extractProbeCmdOpts(arg))
+    ),
+    vscode.commands.registerCommand("ra8.eraseHardware", (arg?: unknown) =>
+      probeManager.eraseTarget(extractProbeCmdOpts(arg))
+    ),
+    vscode.commands.registerCommand("ra8.resetHardwareHalt", (arg?: unknown) =>
+      probeManager.resetTarget({ ...extractProbeCmdOpts(arg), halt: true })
+    ),
+    vscode.commands.registerCommand("ra8.resetHardwareRun", (arg?: unknown) =>
+      probeManager.resetTarget({ ...extractProbeCmdOpts(arg), halt: false })
+    ),
+    vscode.commands.registerCommand("ra8.wakeHardware", (arg?: unknown) =>
+      probeManager.wakeTarget(extractProbeCmdOpts(arg))
+    ),
+    vscode.commands.registerCommand("ra8.faultDump", (arg?: unknown) =>
+      probeManager.faultDump(extractProbeCmdOpts(arg))
+    ),
+    vscode.commands.registerCommand("ra8.debugHardware", (arg?: unknown) => {
+      const opts = extractProbeCmdOpts(arg);
+      return probeManager.launchDebugForTarget({
+        target: opts.target ?? "ek-ra8d2",
+        serial: opts.serial,
+        image: opts.image,
+      });
+    }),
     vscode.commands.registerCommand(
       "ra8.startProbeGdb",
-      (opts?: { host?: string; port?: number; target?: string; serial?: string }) =>
-        probeManager.startGdbServer(opts)
+      (opts?: { host?: string; port?: number; target?: string; serial?: string } | ProbeTreeNode) => {
+        const extracted = extractProbeCmdOpts(opts);
+        const raw = opts && typeof opts === "object" ? (opts as { host?: string; port?: number }) : {};
+        return probeManager.startGdbServer({
+          host: raw.host,
+          port: raw.port,
+          target: extracted.target,
+          serial: extracted.serial,
+        });
+      }
     ),
-    vscode.commands.registerCommand("ra8.stopProbeGdb", () => probeManager.stopGdbServer())
+    vscode.commands.registerCommand("ra8.stopProbeGdb", () => probeManager.stopGdbServer()),
+    vscode.commands.registerCommand("ra8.openRtt", async (arg?: unknown) => {
+      try {
+        const opts = extractProbeCmdOpts(arg);
+        const raw = arg && typeof arg === "object" ? (arg as { channel?: number; elf?: string }) : {};
+        return openRttTerminal({
+          target: opts.target,
+          serial: opts.serial,
+          elf: raw.elf ?? opts.image,
+          channel: raw.channel,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`RA8 RTT: ${msg}`);
+        return undefined;
+      }
+    }),
+    vscode.commands.registerCommand("ra8.openVcom", async (arg?: unknown) => {
+      try {
+        const opts = extractProbeCmdOpts(arg);
+        let vcomPath = opts.vcomPath;
+        if (!vcomPath) {
+          const probes = await probeManager.queryProbes(
+            vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+          );
+          const withVcom = probes.filter((p) => Boolean(p.vcom_path));
+          if (withVcom.length === 0) {
+            void vscode.window.showInformationMessage(
+              vscode.l10n.t("No RA8 probe with a VCOM serial port detected.")
+            );
+            return undefined;
+          }
+          if (withVcom.length === 1 || typeof vscode.window.showQuickPick !== "function") {
+            vcomPath = withVcom[0]!.vcom_path!;
+          } else {
+            const picked = await vscode.window.showQuickPick(
+              withVcom.map((p) => ({
+                label: p.vcom_path!,
+                description: `${p.product} (${p.serial})`,
+              })),
+              { placeHolder: vscode.l10n.t("Select hardware VCOM serial port") }
+            );
+            vcomPath = picked?.label;
+          }
+        }
+        if (!vcomPath) return undefined;
+        return openVcomTerminal(vcomPath);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void vscode.window.showErrorMessage(`RA8 VCOM: ${msg}`);
+        return undefined;
+      }
+    }),
+    vscode.commands.registerCommand("ra8.refreshPeripherals", () =>
+      peripheralsTreeProvider.refreshAllLoaded()
+    ),
+    vscode.commands.registerCommand("ra8.loadSvd", () => peripheralsTreeProvider.promptAndLoadSvd()),
+    vscode.commands.registerCommand("ra8.writeRegister", (node?: PeripheralTreeNode) =>
+      node ? peripheralsTreeProvider.writeNodeValue(node) : false
+    ),
+    vscode.commands.registerCommand("ra8.refreshTests", () => testController?.refreshTests())
   );
 }
 
@@ -620,5 +803,7 @@ export function deactivate(): void {
   BoardPanel.disposeCurrent();
   disposeWebWorkbench();
   disposeUartTerminal();
+  disposeRttTerminal();
+  disposeVcomTerminal();
   sharedRpcPool.disposeAll();
 }

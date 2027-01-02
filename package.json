@@ -25,6 +25,8 @@
     "gdb",
     "swd",
     "cmsis-dap",
+    "rtt",
+    "svd",
     "uart",
     "zig"
   ],
@@ -33,6 +35,7 @@
   },
   "categories": [
     "Debuggers",
+    "Testing",
     "Other"
   ],
   "capabilities": {
@@ -41,6 +44,9 @@
       "restrictedConfigurations": [
         "ra8.emulatorPath",
         "ra8.probePath",
+        "ra8.gdbPath",
+        "ra8.verifyPath",
+        "ra8.svdPath",
         "ra8.probeGdbHost",
         "ra8.serveUrl",
         "ra8.webUrl"
@@ -55,7 +61,8 @@
     "build": "npm run clean && tsc -p tsconfig.json",
     "watch": "tsc -watch -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test \"test/*.test.mjs\""
+    "test": "npm run build && node --test \"test/*.test.mjs\"",
+    "test:smoke": "node --test \"test/extension-smoke.test.mjs\""
   },
   "contributes": {
     "breakpoints": [
@@ -84,6 +91,27 @@
         "language": "rust"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "ra8-workbench",
+          "title": "%viewsContainer.ra8Workbench.title%",
+          "icon": "media/ra8-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "ra8-workbench": [
+        {
+          "id": "ra8.probesView",
+          "name": "%view.probes.name%"
+        },
+        {
+          "id": "ra8.peripheralsView",
+          "name": "%view.peripherals.name%"
+        }
+      ]
+    },
     "debuggers": [
       {
         "type": "ra8",
@@ -199,6 +227,290 @@
             "preLaunchTask": ""
           }
         ]
+      },
+      {
+        "type": "ra8-probe",
+        "label": "RA8 Hardware Probe (SWD / GDB)",
+        "languages": [
+          "zig",
+          "c",
+          "cpp",
+          "arm",
+          "asm",
+          "assembly",
+          "gas",
+          "rust"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "%probeLaunch.program.description%"
+              },
+              "target": {
+                "type": "string",
+                "enum": [
+                  "ek-ra8d2",
+                  "ek-ra8p1",
+                  "fpb-ra8e1",
+                  "fpb-ra4t1",
+                  "ra8d2",
+                  "ra8p1",
+                  "ra8e1",
+                  "ra4t1"
+                ],
+                "default": "ek-ra8d2",
+                "description": "%probeLaunch.target.description%"
+              },
+              "serial": {
+                "type": "string",
+                "description": "%probeLaunch.serial.description%"
+              },
+              "core": {
+                "type": "string",
+                "enum": [
+                  "cpu0",
+                  "cpu1",
+                  "both"
+                ],
+                "default": "both",
+                "description": "%probeLaunch.core.description%"
+              },
+              "speedKhz": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50000,
+                "default": 1000,
+                "description": "%probeLaunch.speedKhz.description%"
+              },
+              "host": {
+                "type": "string",
+                "default": "127.0.0.1",
+                "description": "%probeLaunch.host.description%"
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 65535,
+                "default": 0,
+                "description": "%probeLaunch.port.description%"
+              },
+              "flashOnLaunch": {
+                "type": "boolean",
+                "default": true,
+                "description": "%probeLaunch.flashOnLaunch.description%"
+              },
+              "verifyOnFlash": {
+                "type": "boolean",
+                "default": true,
+                "description": "%probeLaunch.verifyOnFlash.description%"
+              },
+              "resetOnLaunch": {
+                "type": "boolean",
+                "default": true,
+                "description": "%probeLaunch.resetOnLaunch.description%"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": true,
+                "description": "%probeLaunch.stopOnEntry.description%"
+              },
+              "cwd": {
+                "type": "string",
+                "default": "${workspaceFolder}",
+                "description": "%probeLaunch.cwd.description%"
+              },
+              "probePath": {
+                "type": "string",
+                "description": "%probeLaunch.probePath.description%"
+              },
+              "gdbPath": {
+                "type": "string",
+                "description": "%probeLaunch.gdbPath.description%"
+              },
+              "gdbBackend": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "cortex-debug",
+                  "mi-dap"
+                ],
+                "default": "auto",
+                "description": "%probeLaunch.gdbBackend.description%"
+              },
+              "svdFile": {
+                "type": "string",
+                "description": "%probeLaunch.svdFile.description%"
+              }
+            }
+          },
+          "attach": {
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "%probeLaunch.program.description%"
+              },
+              "target": {
+                "type": "string",
+                "default": "ek-ra8d2",
+                "description": "%probeLaunch.target.description%"
+              },
+              "serial": {
+                "type": "string",
+                "description": "%probeLaunch.serial.description%"
+              },
+              "core": {
+                "type": "string",
+                "enum": [
+                  "cpu0",
+                  "cpu1",
+                  "both"
+                ],
+                "default": "both",
+                "description": "%probeLaunch.core.description%"
+              },
+              "host": {
+                "type": "string",
+                "default": "127.0.0.1",
+                "description": "%probeLaunch.host.description%"
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535,
+                "default": 2331,
+                "description": "%probeAttach.port.description%"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": true,
+                "description": "%probeLaunch.stopOnEntry.description%"
+              },
+              "gdbPath": {
+                "type": "string",
+                "description": "%probeLaunch.gdbPath.description%"
+              },
+              "gdbBackend": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "cortex-debug",
+                  "mi-dap"
+                ],
+                "default": "auto",
+                "description": "%probeLaunch.gdbBackend.description%"
+              },
+              "svdFile": {
+                "type": "string",
+                "description": "%probeLaunch.svdFile.description%"
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "ra8-probe",
+            "request": "launch",
+            "name": "RA8 Hardware: EK-RA8D2 (Flash & Debug)",
+            "program": "${workspaceFolder}/zig-out/bin/app.elf",
+            "target": "ek-ra8d2",
+            "core": "both",
+            "flashOnLaunch": true,
+            "stopOnEntry": true
+          },
+          {
+            "type": "ra8-probe",
+            "request": "launch",
+            "name": "RA8 Hardware: EK-RA8P1 (Flash & Debug)",
+            "program": "${workspaceFolder}/zig-out/bin/app.elf",
+            "target": "ek-ra8p1",
+            "core": "both",
+            "flashOnLaunch": true,
+            "stopOnEntry": true
+          },
+          {
+            "type": "ra8-probe",
+            "request": "launch",
+            "name": "RA8 Hardware: FPB-RA8E1 (Flash & Debug)",
+            "program": "${workspaceFolder}/zig-out/bin/app.elf",
+            "target": "fpb-ra8e1",
+            "core": "cpu0",
+            "flashOnLaunch": true,
+            "stopOnEntry": true
+          },
+          {
+            "type": "ra8-probe",
+            "request": "launch",
+            "name": "RA8 Hardware: FPB-RA4T1 (Flash & Debug)",
+            "program": "${workspaceFolder}/zig-out/bin/app.elf",
+            "target": "fpb-ra4t1",
+            "core": "cpu0",
+            "flashOnLaunch": true,
+            "stopOnEntry": true
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "RA8 Hardware: EK-RA8D2 (Flash & Debug)",
+            "description": "%probeSnippet.ekRa8d2.description%",
+            "body": {
+              "type": "ra8-probe",
+              "request": "launch",
+              "name": "RA8 Hardware: EK-RA8D2",
+              "program": "^\"\\${workspaceFolder}/zig-out/bin/app.elf\"",
+              "target": "ek-ra8d2",
+              "core": "both",
+              "flashOnLaunch": true,
+              "stopOnEntry": true
+            }
+          },
+          {
+            "label": "RA8 Hardware: EK-RA8P1 (Flash & Debug)",
+            "description": "%probeSnippet.ekRa8p1.description%",
+            "body": {
+              "type": "ra8-probe",
+              "request": "launch",
+              "name": "RA8 Hardware: EK-RA8P1",
+              "program": "^\"\\${workspaceFolder}/zig-out/bin/app.elf\"",
+              "target": "ek-ra8p1",
+              "core": "both",
+              "flashOnLaunch": true,
+              "stopOnEntry": true
+            }
+          },
+          {
+            "label": "RA8 Hardware: FPB-RA8E1 (Flash & Debug)",
+            "description": "%probeSnippet.fpbRa8e1.description%",
+            "body": {
+              "type": "ra8-probe",
+              "request": "launch",
+              "name": "RA8 Hardware: FPB-RA8E1",
+              "program": "^\"\\${workspaceFolder}/zig-out/bin/app.elf\"",
+              "target": "fpb-ra8e1",
+              "core": "cpu0",
+              "flashOnLaunch": true,
+              "stopOnEntry": true
+            }
+          },
+          {
+            "label": "RA8 Hardware: FPB-RA4T1 (Flash & Debug)",
+            "description": "%probeSnippet.fpbRa4t1.description%",
+            "body": {
+              "type": "ra8-probe",
+              "request": "launch",
+              "name": "RA8 Hardware: FPB-RA4T1",
+              "program": "^\"\\${workspaceFolder}/zig-out/bin/app.elf\"",
+              "target": "fpb-ra4t1",
+              "core": "cpu0",
+              "flashOnLaunch": true,
+              "stopOnEntry": true
+            }
+          }
+        ]
       }
     ],
     "commands": [
@@ -238,19 +550,94 @@
         "icon": "$(plug)"
       },
       {
+        "command": "ra8.refreshProbes",
+        "title": "%command.refreshProbes.title%",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "ra8.probeInfo",
+        "title": "%command.probeInfo.title%",
+        "icon": "$(pulse)"
+      },
+      {
         "command": "ra8.flashHardware",
         "title": "%command.flashHardware.title%",
         "icon": "$(zap)"
       },
       {
+        "command": "ra8.verifyHardware",
+        "title": "%command.verifyHardware.title%",
+        "icon": "$(verified)"
+      },
+      {
+        "command": "ra8.eraseHardware",
+        "title": "%command.eraseHardware.title%",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "ra8.resetHardwareHalt",
+        "title": "%command.resetHardwareHalt.title%",
+        "icon": "$(debug-pause)"
+      },
+      {
+        "command": "ra8.resetHardwareRun",
+        "title": "%command.resetHardwareRun.title%",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "ra8.wakeHardware",
+        "title": "%command.wakeHardware.title%",
+        "icon": "$(flame)"
+      },
+      {
+        "command": "ra8.faultDump",
+        "title": "%command.faultDump.title%",
+        "icon": "$(bug)"
+      },
+      {
+        "command": "ra8.debugHardware",
+        "title": "%command.debugHardware.title%",
+        "icon": "$(debug-alt)"
+      },
+      {
         "command": "ra8.startProbeGdb",
         "title": "%command.startProbeGdb.title%",
-        "icon": "$(debug-alt)"
+        "icon": "$(radio-tower)"
       },
       {
         "command": "ra8.stopProbeGdb",
         "title": "%command.stopProbeGdb.title%",
         "icon": "$(debug-stop)"
+      },
+      {
+        "command": "ra8.openRtt",
+        "title": "%command.openRtt.title%",
+        "icon": "$(output)"
+      },
+      {
+        "command": "ra8.openVcom",
+        "title": "%command.openVcom.title%",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "ra8.refreshPeripherals",
+        "title": "%command.refreshPeripherals.title%",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "ra8.loadSvd",
+        "title": "%command.loadSvd.title%",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "ra8.writeRegister",
+        "title": "%command.writeRegister.title%",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "ra8.refreshTests",
+        "title": "%command.refreshTests.title%",
+        "icon": "$(beaker)"
       }
     ],
     "keybindings": [
@@ -284,6 +671,105 @@
           "command": "ra8.openUart",
           "when": "debugType == 'ra8'",
           "group": "navigation@11"
+        },
+        {
+          "command": "ra8.openRtt",
+          "when": "debugType == 'ra8-probe'",
+          "group": "navigation@10"
+        },
+        {
+          "command": "ra8.faultDump",
+          "when": "debugType == 'ra8-probe'",
+          "group": "navigation@11"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "ra8.refreshProbes",
+          "when": "view == ra8.probesView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "ra8.openRtt",
+          "when": "view == ra8.probesView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "ra8.refreshPeripherals",
+          "when": "view == ra8.peripheralsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "ra8.loadSvd",
+          "when": "view == ra8.peripheralsView",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "ra8.flashHardware",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom || viewItem == ra8TargetPreset)",
+          "group": "inline@1"
+        },
+        {
+          "command": "ra8.debugHardware",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom || viewItem == ra8TargetPreset)",
+          "group": "inline@2"
+        },
+        {
+          "command": "ra8.openRtt",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom)",
+          "group": "inline@3"
+        },
+        {
+          "command": "ra8.openVcom",
+          "when": "view == ra8.probesView && viewItem == ra8ProbeWithVcom",
+          "group": "inline@4"
+        },
+        {
+          "command": "ra8.probeInfo",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom)",
+          "group": "probe@1"
+        },
+        {
+          "command": "ra8.resetHardwareRun",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom || viewItem == ra8TargetPreset)",
+          "group": "probe@2"
+        },
+        {
+          "command": "ra8.resetHardwareHalt",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom || viewItem == ra8TargetPreset)",
+          "group": "probe@3"
+        },
+        {
+          "command": "ra8.wakeHardware",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom || viewItem == ra8TargetPreset)",
+          "group": "probe@4"
+        },
+        {
+          "command": "ra8.faultDump",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom)",
+          "group": "probe@5"
+        },
+        {
+          "command": "ra8.verifyHardware",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom || viewItem == ra8TargetPreset)",
+          "group": "probe@6"
+        },
+        {
+          "command": "ra8.eraseHardware",
+          "when": "view == ra8.probesView && (viewItem == ra8Probe || viewItem == ra8ProbeWithVcom || viewItem == ra8TargetPreset)",
+          "group": "probe@7"
+        },
+        {
+          "command": "ra8.stopProbeGdb",
+          "when": "view == ra8.probesView && viewItem == ra8GdbService",
+          "group": "inline@1"
+        },
+        {
+          "command": "ra8.writeRegister",
+          "when": "view == ra8.peripheralsView && (viewItem == ra8RegisterRw || viewItem == ra8FieldRw)",
+          "group": "inline@1"
         }
       ],
       "debug/callstack/context": [
@@ -315,6 +801,10 @@
         {
           "command": "ra8.reverseContinue",
           "when": "debugType == 'ra8'"
+        },
+        {
+          "command": "ra8.writeRegister",
+          "when": "false"
         }
       ]
     },
@@ -352,10 +842,38 @@
           "default": "ra8_probe",
           "description": "%config.probePath.description%"
         },
+        "ra8.gdbPath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "arm-none-eabi-gdb",
+          "description": "%config.gdbPath.description%"
+        },
+        "ra8.verifyPath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "ra8_verify",
+          "description": "%config.verifyPath.description%"
+        },
+        "ra8.svdPath": {
+          "type": "string",
+          "default": "",
+          "description": "%config.svdPath.description%"
+        },
         "ra8.probeTarget": {
           "type": "string",
           "default": "",
           "description": "%config.probeTarget.description%"
+        },
+        "ra8.probeCore": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "cpu0",
+            "cpu1",
+            "both"
+          ],
+          "default": "auto",
+          "description": "%config.probeCore.description%"
         },
         "ra8.probeGdbHost": {
           "type": "string",
@@ -375,6 +893,20 @@
           "maximum": 50000,
           "default": 1000,
           "description": "%config.probeSpeedKhz.description%"
+        },
+        "ra8.rttChannel": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15,
+          "default": 0,
+          "description": "%config.rttChannel.description%"
+        },
+        "ra8.vcomBaudRate": {
+          "type": "integer",
+          "minimum": 1200,
+          "maximum": 4000000,
+          "default": 115200,
+          "description": "%config.vcomBaudRate.description%"
         }
       }
     }

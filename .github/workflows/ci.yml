@@ -31,6 +31,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run vscode:prepublish
+      - run: npm run test:smoke
       - name: Verify prepublish output has no source maps
         shell: bash
         run: |
@@ -46,6 +47,7 @@ jobs:
           echo "$files"
           echo "$files" | grep -q '^dist/extension\.js$'
           echo "$files" | grep -q '^package\.nls\.json$'
+          echo "$files" | grep -q '^media/ra8-icon\.svg$'
           if echo "$files" | grep -Eq '^(docs/|src/|test/|\.vscode/|\.gitignore|.*\.map$)'; then
             echo "Unexpected excluded files found in VSIX file list"
             exit 1
